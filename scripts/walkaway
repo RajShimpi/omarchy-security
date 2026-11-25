@@ -2,17 +2,21 @@
 """Walk-away lock: lock the screen when your phone leaves Bluetooth range.
 
   walkaway devices            -> JSON: paired Bluetooth devices to choose from
-  walkaway set <mac> [name]   -> use this device and turn the lock on
+  walkaway set                -> use the device given as JSON {"mac", "name"} on
+                                 standard input and turn the lock on
   walkaway off | on           -> turn it off / on
   walkaway tick               -> check once (Service.qml runs this every 20 s)
   walkaway status             -> JSON state for the panel
+
+Device addresses and names are never passed as process arguments: they are read
+from BlueZ over D-Bus. Every command first makes the plugin's files private.
 
 It never unlocks — only you do, with your password or fingerprint, because a
 Bluetooth signal is easy to fake. It won't lock when Bluetooth is off, before
 the phone has been seen once, or while the screen is already locked.
 Settings: ~/.config/omarchy/walkaway.json
 """
-import json, os, re, subprocess, sys, time
+import json, os, re, stat, subprocess, sys, tempfile, time
 
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config/omarchy/walkaway.json")
@@ -28,38 +32,92 @@ def load(p, default):
 
 
 def save(p, d):
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p + ".tmp", "w") as f:
-        json.dump(d, f, indent=2)
-    os.replace(p + ".tmp", p)
-
-
-def bt(*args, timeout=10):
+    folder = os.path.dirname(p)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    p = os.path.realpath(p)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(p) + ".", dir=os.path.dirname(p))  # 0600
     try:
-        return subprocess.run(["bluetoothctl", *args], capture_output=True, text=True, timeout=timeout).stdout
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return getattr(e, "stdout", "") or ""
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f, indent=2)
+        os.replace(tmp, p)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
-def strip(s):
-    return re.sub(r"\x1b\[[0-9;]*m", "", s or "")
+def tighten():
+    """0600 for the settings and state files, including ones older versions left."""
+    for p in (CONF, STATE):
+        try:
+            os.unlink(p + ".tmp")
+        except FileNotFoundError:
+            pass
+        try:
+            fd = os.open(os.path.realpath(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+
+
+def bluez():
+    """Every BlueZ object as {path: {interface: {property: value}}}; {} on failure."""
+    try:
+        r = subprocess.run(["busctl", "--system", "--auto-start=no", "--json=short", "call", "org.bluez", "/",
+                            "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+                           capture_output=True, text=True, timeout=10)
+        objects = json.loads(r.stdout)["data"][0]
+        return {path: {iface: {k: v.get("data") for k, v in props.items()} for iface, props in ifaces.items()}
+                for path, ifaces in objects.items()}
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.TimeoutExpired):
+        return {}
+
+
+def interfaces(name):
+    return [i[name] for i in bluez().values() if name in i]
 
 
 def powered():
-    return "Powered: yes" in bt("show")
+    return any(a.get("Powered") is True for a in interfaces("org.bluez.Adapter1"))
+
+
+def device(mac):
+    """(connected, strongest RSSI or None) over every adapter that knows the device."""
+    found = [d for d in interfaces("org.bluez.Device1") if str(d.get("Address", "")).upper() == mac.upper()]
+    rssi = [d["RSSI"] for d in found if isinstance(d.get("RSSI"), int)]
+    return any(d.get("Connected") is True for d in found), max(rssi) if rssi else None
 
 
 def seen(mac, min_rssi):
     """(present, rssi): connected, or advertising with a strong enough signal."""
-    info = strip(bt("info", mac))
-    if "Connected: yes" in info:
+    connected, best = device(mac)
+    if connected:
         return True, None
-    out = strip(bt("--timeout", "6", "scan", "on", timeout=9))
-    rssis = [int(v) for v in re.findall(re.escape(mac) + r" RSSI: 0x[0-9a-f]+ \((-?\d+)\)", out, re.I)]
-    m = re.search(r"RSSI: 0x[0-9a-f]+ \((-?\d+)\)", info)
-    if m:
-        rssis.append(int(m.group(1)))
-    best = max(rssis) if rssis else None
+    # BlueZ only reports signal strength while a discovery is running.
+    try:
+        scan = subprocess.Popen(["bluetoothctl", "--timeout", "6", "scan", "on"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        scan = None
+    try:
+        for _ in range(5 if scan else 0):
+            time.sleep(1)
+            connected, rssi = device(mac)
+            if connected:
+                return True, None
+            if rssi is not None:
+                best = rssi if best is None else max(best, rssi)
+    finally:
+        if scan:
+            try:
+                scan.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                scan.kill()
+                scan.wait()
     return (best is not None and best >= min_rssi), best
 
 
@@ -93,29 +151,37 @@ def cmd_tick():
 
 
 def cmd_devices():
-    out = []
-    for line in strip(bt("devices", "Paired")).splitlines():
-        m = re.match(r"Device ([0-9A-F:]{17}) (.+)", line.strip())
-        if m:
-            info = strip(bt("info", m.group(1)))
-            icon = re.search(r"Icon: (\S+)", info)
-            out.append({"mac": m.group(1), "name": m.group(2), "icon": icon.group(1) if icon else "",
-                        "connected": "Connected: yes" in info})
+    out = [{"mac": str(d.get("Address", "")), "name": str(d.get("Alias") or d.get("Name") or "Unnamed device"),
+            "icon": str(d.get("Icon") or ""), "connected": d.get("Connected") is True}
+           for d in interfaces("org.bluez.Device1") if d.get("Paired") is True]
     out.sort(key=lambda d: (d["icon"] != "phone", d["name"]))
     print(json.dumps(out))
 
 
+def cmd_set():
+    try:
+        d = json.loads(sys.stdin.readline())
+        mac = str(d["mac"]).upper()
+        name = str(d.get("name") or mac)[:100]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        sys.exit('walkaway set expects {"mac": "...", "name": "..."} on standard input')
+    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", mac):
+        sys.exit("walkaway: not a Bluetooth address")
+    c = load(CONF, DEFAULTS); c.update({"device": mac, "name": name, "enabled": True}); save(CONF, c)
+    save(STATE, {"lastSeen": 0, "seenOnce": False, "lockedAt": 0})
+
+
 def main(a):
-    if a[:1] == ["tick"]:
+    tighten()
+    if a == ["tick"]:
         cmd_tick()
-    elif a[:1] == ["devices"]:
+    elif a == ["devices"]:
         cmd_devices()
-    elif a[:1] == ["set"] and len(a) >= 2:
-        c = load(CONF, DEFAULTS); c.update({"device": a[1].upper(), "name": " ".join(a[2:]) or a[1], "enabled": True}); save(CONF, c)
-        save(STATE, {"lastSeen": 0, "seenOnce": False, "lockedAt": 0})
-    elif a[:1] in (["on"], ["off"]):
+    elif a == ["set"]:
+        cmd_set()
+    elif a in (["on"], ["off"]):
         c = load(CONF, DEFAULTS); c["enabled"] = a[0] == "on"; save(CONF, c)
-    elif a[:1] == ["status"]:
+    elif a == ["status"]:
         print(json.dumps({"config": load(CONF, DEFAULTS), "state": load(STATE, {})}))
     else:
         print(__doc__); sys.exit(2)

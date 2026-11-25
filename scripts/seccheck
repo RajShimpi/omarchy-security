@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
 """Daily security check for the Security bar panel.
 
-  seccheck run          -> run all checks, write ~/.cache/omarchy/seccheck.json, print it
-  seccheck fix <id>     -> apply the safe automatic fix for a check (env-perms, ssh-perms)
+  seccheck run              -> run all checks, write ~/.cache/omarchy/seccheck.json, print it
+  seccheck fix <id>         -> remove group/other access (env-perms, ssh-perms)
+  seccheck terminal <id>    -> interactive fix in a terminal: firewall, update,
+                               ssh-help, edit-secrets (asks before changing anything)
+  seccheck tighten          -> make the plugin's own files private (every command does)
 
 Never prints secret values: findings name the file, line and kind of secret only.
+Settings (optional, read only): ~/.config/omarchy/security.json {"roots": [...]}
 """
-import glob, json, os, re, stat, subprocess, sys, time
+import glob, json, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time
 
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(HOME, ".cache/omarchy/seccheck.json")
+SETTINGS = os.path.join(HOME, ".config/omarchy/security.json")
+UFW_CONF = "/etc/ufw/ufw.conf"
+REPORT_VERSION = 2
+DEFAULT_ROOTS = ["~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Work", "~/work"]
+REPO_DEPTH = 3
+SKIP_DIRS = {"node_modules", ".git", "vendor", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache"}
+SECRET_FILES = (".bashrc", ".bash_profile", ".profile", ".zshrc", ".config/fish/config.fish", ".npmrc", ".gitconfig")
+FIREWALL_COMMANDS = [["sudo", "ufw", "default", "deny", "incoming"], ["sudo", "ufw", "enable"],
+                     ["sudo", "systemctl", "enable", "--now", "ufw"]]
 SECRET_PATTERNS = [
     ("GitLab token", r"glpat-[A-Za-z0-9_\-]{16,}"), ("GitHub token", r"gh[pousr]_[A-Za-z0-9]{30,}"),
     ("OpenAI/Anthropic key", r"sk-(?:ant-)?[A-Za-z0-9_\-]{20,}"), ("AWS access key", r"AKIA[0-9A-Z]{16}"),
@@ -18,9 +31,10 @@ SECRET_PATTERNS = [
 ]
 
 
-def run(cmd, timeout=60):
+def run(cmd, timeout=60, env=None):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           env=env, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout
     except (OSError, subprocess.TimeoutExpired):
         return 1, ""
@@ -30,15 +44,106 @@ def check(cid, title, status, detail, items=None, fix=None):
     return {"id": cid, "title": title, "status": status, "detail": detail, "items": items or [], "fix": fix}
 
 
-def env_files():
-    skip = {"node_modules", ".git", "vendor", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache"}
+def short(path):
+    return "~" + path[len(HOME):] if path.startswith(HOME + os.sep) else path
+
+
+def listed(items, limit=15):
+    return items[:limit] + ([f"... and {len(items) - limit} more"] if len(items) > limit else [])
+
+
+def mode_of(path, follow=False):
+    """(permission bits, is our own regular file or folder)"""
+    st = os.stat(path) if follow else os.lstat(path)
+    ours = st.st_uid == os.getuid() and (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))
+    return stat.S_IMODE(st.st_mode), ours
+
+
+def restrict(path, mask=0o700, follow=False):
+    """Keep only the bits in mask. Returns True when something changed."""
+    flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise PermissionError(path)
+        old = stat.S_IMODE(st.st_mode)
+        if old & ~mask:
+            os.fchmod(fd, old & mask)
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def tighten():
+    """Private modes for this plugin's files, including ones older versions left."""
+    try:
+        os.unlink(CACHE + ".tmp")
+    except FileNotFoundError:
+        pass
+    for path in (CACHE, SETTINGS):
+        try:
+            restrict(os.path.realpath(path), 0o600)
+        except OSError:
+            pass
+
+
+def write_private(path, text):
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=folder)  # 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def roots():
+    """Project folders to look in, from the settings file or the defaults."""
+    wanted = DEFAULT_ROOTS
+    try:
+        with open(SETTINGS) as f:
+            user = json.load(f).get("roots")
+        if isinstance(user, list) and all(isinstance(r, str) for r in user):
+            wanted = user
+    except (OSError, ValueError, AttributeError):
+        pass
     out = []
-    for root in (os.path.join(HOME, "Projects"), os.path.join(HOME, "Work")):
+    for r in wanted:
+        p = os.path.realpath(os.path.expanduser(r))
+        if os.path.isdir(p) and p not in out:
+            out.append(p)
+    return out
+
+
+def env_files():
+    out = set()
+    for root in roots():
         for d, dirs, files in os.walk(root):
-            dirs[:] = [x for x in dirs if x not in skip]
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
             for f in files:
                 if (f == ".env" or f.startswith(".env.")) and not re.search(r"\.(example|sample|template|dist)$", f):
-                    out.append(os.path.join(d, f))
+                    path = os.path.join(d, f)
+                    # Symlinks are skipped: a fix must never reach outside the folder.
+                    if os.path.isfile(path) and not os.path.islink(path):
+                        out.add(path)
+    return sorted(out)
+
+
+def repos():
+    out = set()
+    for root in roots():
+        for d, dirs, files in os.walk(root):
+            if ".git" in dirs or ".git" in files:
+                out.add(d)
+                dirs[:] = []
+                continue
+            depth = 0 if d == root else os.path.relpath(d, root).count(os.sep) + 1
+            dirs[:] = [] if depth >= REPO_DEPTH else [x for x in dirs if x not in SKIP_DIRS]
     return sorted(out)
 
 
@@ -53,15 +158,33 @@ def c_updates():
     return check("updates", "System updates", "warn" if important or len(pkgs) > 30 else "info",
                  f"{len(pkgs)} updates waiting" + (f", including {len(important)} security-relevant" if important else "") + ".",
                  [p.split()[0] + "  " + " ".join(p.split()[1:]) for p in (important or pkgs)[:12]],
-                 {"label": "Update now", "terminal": "omarchy update"})
+                 {"label": "Update now", "action": "update"})
+
+
+def active(unit):
+    return run(["systemctl", "is-active", "--quiet", unit])[0] == 0
+
+
+def firewall_running():
+    """Name of the active firewall service, or None."""
+    if active("ufw"):
+        # ufw.service stays "active" even after "ufw disable".
+        try:
+            with open(UFW_CONF) as f:
+                if re.search(r"^ENABLED=no", f.read(), re.M):
+                    return next((u for u in ("firewalld", "nftables") if active(u)), None)
+        except OSError:
+            pass
+        return "ufw"
+    return next((u for u in ("firewalld", "nftables") if active(u)), None)
 
 
 def c_firewall():
-    code, _ = run(["systemctl", "is-active", "--quiet", "ufw"])
-    if code == 0:
-        return check("firewall", "Firewall", "ok", "ufw is running.")
-    return check("firewall", "Firewall", "bad", "No firewall is running — anything listening on the network is reachable.",
-                 fix={"label": "Enable ufw", "terminal": "sudo ufw default deny incoming && sudo ufw enable && sudo systemctl enable --now ufw"})
+    name = firewall_running()
+    if name:
+        return check("firewall", "Firewall", "ok", f"{name} is running.")
+    fix = {"label": "Enable ufw (asks first)", "action": "firewall"} if shutil.which("ufw") else None
+    return check("firewall", "Firewall", "bad", "No ufw, firewalld or nftables service is active.", fix=fix)
 
 
 def c_exposed():
@@ -78,18 +201,47 @@ def c_exposed():
         items.append(f":{port}  {m.group(1) if m else 'system service'}")
     if not items:
         return check("exposed", "Open to the network", "ok", "Nothing is listening on all network interfaces.")
-    fw = run(["systemctl", "is-active", "--quiet", "ufw"])[0] == 0
+    fw = firewall_running() is not None
     return check("exposed", "Open to the network", "info" if fw else "warn",
                  f"{len(items)} ports listen on all interfaces" + (" (the firewall should block them from outside)." if fw else " and no firewall is running."),
                  sorted(set(items)))
 
 
+def loose_env_files():
+    out = []
+    for f in env_files():
+        try:
+            mode, ours = mode_of(f)
+        except OSError:
+            continue
+        if ours and mode & 0o077:
+            out.append(f)
+    return out
+
+
 def c_env_perms():
-    loose = [f for f in env_files() if os.stat(f).st_mode & (stat.S_IRGRP | stat.S_IROTH)]
+    loose = loose_env_files()
     if not loose:
-        return check("env-perms", ".env file permissions", "ok", "All .env files are readable only by you.")
-    return check("env-perms", ".env file permissions", "warn", f"{len(loose)} .env files can be read by other users on this computer.",
-                 [f.replace(HOME, "~") for f in loose][:15], {"label": "Make them private (chmod 600)", "action": "env-perms"})
+        return check("env-perms", ".env file permissions", "ok", "No .env file of yours is open to other users.")
+    return check("env-perms", ".env file permissions", "warn", f"{len(loose)} .env files are open to other users on this computer.",
+                 listed([short(f) for f in loose]),
+                 {"label": "Make them private", "action": "env-perms",
+                  "confirm": f"Click again to change {len(loose)} files"})
+
+
+def private_keys():
+    out = []
+    for f in sorted(glob.glob(os.path.join(HOME, ".ssh", "*"))):
+        if f.endswith(".pub") or os.path.basename(f) in ("known_hosts", "known_hosts.old", "config", "authorized_keys") or not os.path.isfile(f):
+            continue
+        try:
+            with open(f, errors="ignore") as fh:
+                head = fh.read(64)
+        except OSError:
+            continue
+        if "PRIVATE KEY" in head:
+            out.append(f)
+    return out
 
 
 def c_ssh():
@@ -97,60 +249,66 @@ def c_ssh():
     if not os.path.isdir(d):
         return check("ssh-perms", "SSH keys", "info", "No ~/.ssh folder.")
     bad, nopass = [], []
-    if os.stat(d).st_mode & 0o077:
+    if mode_of(d, follow=True)[0] & 0o077:
         bad.append("~/.ssh folder")
-    for f in glob.glob(os.path.join(d, "*")):
-        if f.endswith(".pub") or os.path.basename(f) in ("known_hosts", "known_hosts.old", "config", "authorized_keys") or not os.path.isfile(f):
-            continue
-        try:
-            head = open(f, errors="ignore").read(64)
-        except OSError:
-            continue
-        if "PRIVATE KEY" not in head:
-            continue
-        if os.stat(f).st_mode & 0o077:
-            bad.append(f.replace(HOME, "~"))
-        if run(["ssh-keygen", "-y", "-P", "", "-f", f], timeout=5)[0] == 0:
-            nopass.append(f.replace(HOME, "~"))
+    for f in private_keys():
+        if mode_of(f, follow=True)[0] & 0o077:
+            bad.append(short(f))
+        elif run(["ssh-keygen", "-y", "-P", "", "-f", f], timeout=5)[0] == 0:
+            nopass.append(short(f))
     if bad:
-        return check("ssh-perms", "SSH keys", "bad", "Private keys are readable by others — SSH may refuse them.", bad,
-                     {"label": "Fix permissions", "action": "ssh-perms"})
+        return check("ssh-perms", "SSH keys", "bad", "The SSH folder or private keys are open to other users.", bad,
+                     {"label": "Fix permissions", "action": "ssh-perms",
+                      "confirm": f"Click again to change {len(bad)} item(s)"})
     if nopass:
         return check("ssh-perms", "SSH keys", "info", f"{len(nopass)} private keys have no passphrase (anyone with the file can use them).",
-                     nopass, {"label": "How to add a passphrase", "terminal": "echo 'Run: ssh-keygen -p -f <key>' ; exec bash"})
-    return check("ssh-perms", "SSH keys", "ok", "Keys are private and protected.")
+                     nopass, {"label": "How to add a passphrase", "action": "ssh-help"})
+    return check("ssh-perms", "SSH keys", "ok", "No permission or passphrase problems found.")
+
+
+def secret_findings():
+    """[(path, line number, kind)] - never the value."""
+    found = []
+    for name in SECRET_FILES:
+        f = os.path.join(HOME, name)
+        if not os.path.isfile(f):
+            continue
+        try:
+            with open(f, errors="ignore") as fh:
+                for n, line in enumerate(fh, 1):
+                    for kind, pat in SECRET_PATTERNS:
+                        if re.search(pat, line):
+                            found.append((f, n, kind))
+        except OSError:
+            pass
+    return found
 
 
 def c_plain_secrets():
-    files = [os.path.join(HOME, f) for f in (".bashrc", ".bash_profile", ".profile", ".zshrc", ".config/fish/config.fish", ".npmrc", ".gitconfig")]
-    found = []
-    for f in files:
-        try:
-            for n, line in enumerate(open(f, errors="ignore"), 1):
-                for kind, pat in SECRET_PATTERNS:
-                    if re.search(pat, line):
-                        found.append(f"{f.replace(HOME, '~')}:{n}  {kind}")
-        except OSError:
-            pass
+    found = secret_findings()
     if not found:
-        return check("plain-secrets", "Tokens in shell config", "ok", "No tokens found in your shell or git config files.")
+        return check("plain-secrets", "Tokens in shell config", "ok", "No known token formats found in your shell, npm or git config files.")
     return check("plain-secrets", "Tokens in shell config", "warn",
                  "Tokens are written in plain text in config files. Anything that reads these files (or a screen share) can leak them.",
-                 found, {"label": "Open ~/.bashrc", "terminal": "${EDITOR:-nvim} ~/.bashrc"})
+                 listed([f"{short(f)}:{n}  {kind}" for f, n, kind in found]),
+                 {"label": "Open " + short(found[0][0]), "action": "edit-secrets"})
 
 
 def c_tracked_env():
     hits = []
-    for g in glob.glob(os.path.join(HOME, "Projects", "*", ".git")) + glob.glob(os.path.join(HOME, "Projects", "New", "*", ".git")):
-        repo = os.path.dirname(g)
-        _, out = run(["git", "-C", repo, "ls-files"])
-        for f in out.splitlines():
-            base = os.path.basename(f)
-            if re.fullmatch(r"\.env(\.(local|production|prod|staging|development|dev))?", base):
+    for repo in repos():
+        # A repository's own config must not run anything (core.fsmonitor), and a
+        # broken one must not fall through to a parent repository.
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_CEILING_DIRECTORIES=os.path.dirname(repo))
+        _, out = run(["git", "-c", "core.fsmonitor=false", "-C", repo, "ls-files", "-z"], env=env)
+        for f in out.split("\0"):
+            if re.fullmatch(r"\.env(\.(local|production|prod|staging|development|dev))?", os.path.basename(f)):
                 hits.append(os.path.basename(repo) + "/" + f)
     if not hits:
-        return check("tracked-env", ".env files in git", "ok", "No real .env files are committed.")
-    return check("tracked-env", ".env files in git", "bad", "These .env files are committed — their secrets are in the git history on the server.", hits[:15])
+        return check("tracked-env", ".env files in git", "ok", "No .env files are tracked by git in your project folders.")
+    return check("tracked-env", ".env files in git", "bad",
+                 "These .env files are tracked by git. Anything secret in them is in the history and goes wherever the repository is pushed.",
+                 listed(hits))
 
 
 def c_screen_lock():
@@ -167,8 +325,8 @@ def c_screen_lock():
 def c_encryption():
     _, out = run(["lsblk", "-rno", "TYPE"])
     if "crypt" in out.split():
-        return check("disk", "Disk encryption", "ok", "Your disk is encrypted.")
-    return check("disk", "Disk encryption", "warn", "The disk isn't encrypted — a lost laptop means readable files (including .env secrets).")
+        return check("disk", "Disk encryption", "ok", "An encrypted (dm-crypt) volume is in use.")
+    return check("disk", "Disk encryption", "warn", "No encrypted volume found — a lost laptop means readable files (including .env secrets).")
 
 
 CHECKS = [c_firewall, c_tracked_env, c_ssh, c_env_perms, c_plain_secrets, c_exposed, c_screen_lock, c_encryption, c_updates]
@@ -180,40 +338,92 @@ def cmd_run():
         try:
             results.append(fn())
         except Exception as e:  # one broken check must not hide the others
-            results.append(check(fn.__name__[2:], fn.__name__[2:], "info", f"Check failed: {e}"))
+            results.append(check(fn.__name__[2:], fn.__name__[2:], "info", f"Check failed ({type(e).__name__})."))
     order = {"bad": 0, "warn": 1, "info": 2, "ok": 3}
     results.sort(key=lambda c: order[c["status"]])
-    data = {"at": int(time.time()), "checks": results,
+    data = {"v": REPORT_VERSION, "at": int(time.time()), "checks": results,
             "bad": sum(c["status"] == "bad" for c in results), "warn": sum(c["status"] == "warn" for c in results)}
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE + ".tmp", "w") as f:
-        json.dump(data, f)
-    os.replace(CACHE + ".tmp", CACHE)
+    write_private(CACHE, json.dumps(data))
     print(json.dumps(data))
 
 
 def cmd_fix(cid):
     if cid == "env-perms":
-        for f in env_files():
-            os.chmod(f, 0o600)
+        targets = [(f, False) for f in loose_env_files()]
     elif cid == "ssh-perms":
         d = os.path.join(HOME, ".ssh")
-        os.chmod(d, 0o700)
-        for f in glob.glob(os.path.join(d, "*")):
-            if os.path.isfile(f) and not f.endswith(".pub") and "PRIVATE KEY" in open(f, errors="ignore").read(64):
-                os.chmod(f, 0o600)
+        targets = [(p, True) for p in ([d] if os.path.isdir(d) else []) + private_keys()]
     else:
         print(json.dumps({"error": "No automatic fix for " + cid}))
         sys.exit(1)
-    print(json.dumps({"ok": True}))
+    changed = failed = 0
+    for path, follow in targets:
+        try:
+            changed += restrict(path, 0o700, follow)
+        except OSError:
+            failed += 1
+    print(json.dumps({"ok": not failed, "changed": changed, "failed": failed}))
+    sys.exit(1 if failed else 0)
+
+
+def confirmed(question):
+    try:
+        return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def terminal_action(cid):
+    if cid == "firewall":
+        print("This will run:\n")
+        for cmd in FIREWALL_COMMANDS:
+            print("  " + " ".join(cmd))
+        print("\nIncoming connections without an allow rule will be blocked, including SSH\n"
+              "and local development servers reached from other devices.\n")
+        if not confirmed("Run these commands?"):
+            return print("Nothing was changed.")
+        for cmd in FIREWALL_COMMANDS:
+            if subprocess.call(cmd) != 0:
+                return print("Stopped: " + " ".join(cmd) + " did not finish.")
+    elif cid == "update":
+        if not confirmed("Run 'omarchy update' now?"):
+            return print("Nothing was changed.")
+        subprocess.call(["omarchy", "update"])
+    elif cid == "ssh-help":
+        print("To add a passphrase to a key, run:\n\n  ssh-keygen -p -f ~/.ssh/<key>\n")
+    elif cid == "edit-secrets":
+        found = secret_findings()
+        if not found:
+            return print("No tokens found any more.")
+        editor = shlex.split(os.environ.get("EDITOR") or "nvim")
+        subprocess.call(editor + [found[0][0]])
+
+
+def cmd_terminal(cid):
+    if cid not in ("firewall", "update", "ssh-help", "edit-secrets"):
+        sys.exit("No terminal action for " + cid)
+    try:
+        terminal_action(cid)
+    except OSError as e:
+        print(f"Could not run it: {e}")
+    except KeyboardInterrupt:
+        pass
+    try:
+        input("\nPress Enter to close ")
+    except (EOFError, KeyboardInterrupt):
+        pass
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a[:1] == ["run"]:
+    if a[:1] in (["run"], ["fix"], ["terminal"], ["tighten"]):
+        tighten()
+    if a == ["run"]:
         cmd_run()
     elif a[:1] == ["fix"] and len(a) == 2:
         cmd_fix(a[1])
-    else:
+    elif a[:1] == ["terminal"] and len(a) == 2:
+        cmd_terminal(a[1])
+    elif a != ["tighten"]:
         print(__doc__)
         sys.exit(2)

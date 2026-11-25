@@ -2,12 +2,19 @@
   "schemaVersion": 1,
   "id": "techspawn.security",
   "name": "Security",
-  "version": "1.0.0",
-  "author": "Techspawn",
+  "version": "1.1.0",
+  "author": "Raj Shimpi",
   "license": "MIT",
-  "description": "Daily security check (firewall, exposed ports, .env permissions and commits, tokens in config, SSH keys, updates, disk encryption) with one-click fixes, plus a walk-away lock that locks the screen when your phone leaves Bluetooth range.",
-  "kinds": ["bar-widget", "service"],
-  "entryPoints": { "barWidget": "Panel.qml", "service": "Service.qml" },
+  "description": "Daily security check (firewall, listening ports, .env permissions and git tracking, tokens in shell config, SSH keys, updates, screen lock, disk encryption) with confirmed fixes, plus an optional walk-away lock that locks the screen when your phone leaves Bluetooth range.",
+  "repository": "https://github.com/RajShimpi/omarchy-security",
+  "kinds": [
+    "bar-widget",
+    "service"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml",
+    "service": "Service.qml"
+  },
   "barWidget": {
     "displayName": "Security",
     "description": "Security check and walk-away lock",

@@ -24,6 +24,7 @@ Panel {
   property bool picking: false
   property string expanded: ""
   property string status: ""
+  property string armed: ""      // check id waiting for the confirming click
 
   readonly property int problems: (report.bad || 0) + (report.warn || 0)
 
@@ -32,12 +33,18 @@ Panel {
 
   function applyFix(c) {
     if (!c.fix) return
-    if (c.fix.terminal) {
-      Quickshell.execDetached(["uwsm-app", "--", "ghostty", "-e", "bash", "-lc", c.fix.terminal + "; echo; read -p 'Done — press Enter to close'"])
-      root.close()
-    } else if (c.fix.action) {
-      fixProc.command = [dir + "seccheck", "fix", c.fix.action]
+    var action = String(c.fix.action || "")
+    if (action === "env-perms" || action === "ssh-perms") {
+      // Changing file permissions takes a second, confirming click.
+      if (armed !== c.id) { armed = c.id; return }
+      armed = ""
+      if (fixProc.running) return
+      fixProc.command = [dir + "seccheck", "fix", action]
       fixProc.running = true
+    } else if (["firewall", "update", "ssh-help", "edit-secrets"].indexOf(action) >= 0) {
+      // Runs in your terminal, which asks before changing anything.
+      Quickshell.execDetached(["uwsm-app", "--", "xdg-terminal-exec", "-e", dir + "seccheck", "terminal", action])
+      root.close()
     }
   }
 
@@ -49,9 +56,10 @@ Panel {
     return s < 3600 ? Math.max(1, Math.floor(s / 60)) + " min ago" : s < 86400 ? Math.floor(s / 3600) + " h ago" : Math.floor(s / 86400) + " d ago"
   }
 
-  onOpenedChanged: if (opened) { status = ""; picking = false; refreshWalk() }
+  onOpenedChanged: if (opened) { status = ""; picking = false; armed = ""; reportFile.reload(); refreshWalk() }
 
   FileView {
+    id: reportFile
     path: root.cache
     watchChanges: true
     printErrors: false
@@ -59,8 +67,8 @@ Panel {
     onLoaded: { try { root.report = JSON.parse(text()) } catch (e) {} }
   }
 
-  Process { id: checkProc; command: [root.dir + "seccheck", "run"]; onExited: root.status = "" }
-  Process { id: fixProc; onExited: { root.status = "Fixed."; root.runCheck() } }
+  Process { id: checkProc; command: [root.dir + "seccheck", "run"]; onExited: { root.status = ""; reportFile.reload() } }
+  Process { id: fixProc; onExited: function(code) { root.runCheck(); root.status = code === 0 ? "Permissions updated. Checking again…" : "Some permissions couldn't be changed." } }
   Process {
     id: walkProc
     command: [root.dir + "walkaway", "status"]
@@ -71,7 +79,15 @@ Panel {
     command: [root.dir + "walkaway", "devices"]
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: { try { root.devices = JSON.parse(text) } catch (e) {} } }
   }
-  Process { id: setProc; onExited: { root.picking = false; root.refreshWalk() } }
+  Process { id: toggleProc; onExited: root.refreshWalk() }
+  // The device goes over stdin, so its address and name stay out of process arguments.
+  Process {
+    id: setProc
+    property string payload: ""
+    command: [root.dir + "walkaway", "set"]
+    onStarted: { write(payload + "\n"); payload = ""; stdinEnabled = false }
+    onExited: { root.picking = false; root.refreshWalk() }
+  }
   Timer { interval: 5000; repeat: true; running: root.opened; onTriggered: root.refreshWalk() }
 
   implicitWidth: button.implicitWidth
@@ -95,6 +111,7 @@ Panel {
       radius: height / 2
       color: root.report.bad > 0 ? "#e5484d" : "#f76b15"
       Text {
+        textFormat: Text.PlainText
         id: secBadge
         anchors.centerIn: parent
         text: String(root.problems)
@@ -135,12 +152,13 @@ Panel {
           Row {
             id: hero
             spacing: Style.space(14)
-            Text { text: root.report.bad > 0 ? "󰒙" : "󰒃"; color: root.report.bad > 0 ? "#e5484d" : root.fg; font.family: root.font; font.pixelSize: Style.font.display; anchors.verticalCenter: parent.verticalCenter }
+            Text { textFormat: Text.PlainText; text: root.report.bad > 0 ? "󰒙" : "󰒃"; color: root.report.bad > 0 ? "#e5484d" : root.fg; font.family: root.font; font.pixelSize: Style.font.display; anchors.verticalCenter: parent.verticalCenter }
             Column {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(2)
-              Text { text: "Security"; color: root.fg; font.family: root.font; font.pixelSize: Style.font.title; font.bold: true }
+              Text { textFormat: Text.PlainText; text: "Security"; color: root.fg; font.family: root.font; font.pixelSize: Style.font.title; font.bold: true }
               Text {
+                textFormat: Text.PlainText
                 text: (root.report.bad + " problems · " + root.report.warn + " warnings · checked " + root.ago(root.report.at)).toUpperCase()
                 color: Qt.darker(root.fg, 1.4); font.family: root.font; font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 1.2
               }
@@ -158,6 +176,7 @@ Panel {
         }
 
         Text {
+          textFormat: Text.PlainText
           visible: root.status !== ""
           text: root.status
           color: Commons.Color.accent; font.family: root.font; font.pixelSize: Style.font.bodySmall
@@ -184,7 +203,7 @@ Panel {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: chk.modelData.items.length || chk.modelData.fix ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: root.expanded = chk.open ? "" : chk.modelData.id
+                onClicked: { root.armed = ""; root.expanded = chk.open ? "" : chk.modelData.id }
               }
 
               Column {
@@ -199,11 +218,12 @@ Panel {
                 Row {
                   width: parent.width
                   spacing: Style.space(8)
-                  Text { text: root.statusIcon(chk.modelData.status); color: root.statusColor(chk.modelData.status); font.family: root.font; font.pixelSize: Style.font.body }
+                  Text { textFormat: Text.PlainText; text: root.statusIcon(chk.modelData.status); color: root.statusColor(chk.modelData.status); font.family: root.font; font.pixelSize: Style.font.body }
                   Column {
                     width: parent.width - Style.space(30)
-                    Text { text: chk.modelData.title; color: root.fg; font.family: root.font; font.pixelSize: Style.font.bodySmall; font.bold: true }
+                    Text { textFormat: Text.PlainText; text: chk.modelData.title; color: root.fg; font.family: root.font; font.pixelSize: Style.font.bodySmall; font.bold: true }
                     Text {
+                      textFormat: Text.PlainText
                       width: parent.width
                       wrapMode: Text.Wrap
                       text: chk.modelData.detail
@@ -215,6 +235,7 @@ Panel {
                 Repeater {
                   model: chk.open ? chk.modelData.items : []
                   delegate: Text {
+                    textFormat: Text.PlainText
                     required property var modelData
                     width: chkCol.width
                     leftPadding: Style.space(28)
@@ -227,7 +248,7 @@ Panel {
                 Button {
                   visible: chk.open && !!chk.modelData.fix
                   x: Style.space(28)
-                  text: chk.modelData.fix ? chk.modelData.fix.label : ""
+                  text: !chk.modelData.fix ? "" : root.armed === chk.modelData.id && chk.modelData.fix.confirm ? chk.modelData.fix.confirm : chk.modelData.fix.label
                   iconText: "󰁨"
                   fontSize: Style.font.caption
                   foreground: root.fg; fontFamily: root.font; bordered: true
@@ -251,8 +272,9 @@ Panel {
             anchors.rightMargin: Style.space(10)
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(2)
-            Text { text: "Walk-away lock"; color: root.fg; font.family: root.font; font.pixelSize: Style.font.body; font.bold: true }
+            Text { textFormat: Text.PlainText; text: "Walk-away lock"; color: root.fg; font.family: root.font; font.pixelSize: Style.font.body; font.bold: true }
             Text {
+              textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.Wrap
               color: Qt.darker(root.fg, 1.4); font.family: root.font; font.pixelSize: Style.font.caption
@@ -275,8 +297,8 @@ Panel {
             checked: !!(root.walk.config && root.walk.config.enabled)
             onToggled: {
               if (!root.walk.config.device) { root.picking = true; devProc.running = true; return }
-              setProc.command = [root.dir + "walkaway", checked ? "off" : "on"]
-              setProc.running = true
+              toggleProc.command = [root.dir + "walkaway", checked ? "off" : "on"]
+              toggleProc.running = true
             }
           }
         }
@@ -294,9 +316,10 @@ Panel {
           width: parent.width
           spacing: Style.space(4)
           Text {
+            textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
-            text: root.devices.some(function(d) { return d.icon === "phone" }) ? "Paired devices:" : "No phone is paired yet — pair it in the Bluetooth panel first. Other paired devices:"
+            text: root.devices.some(function(d) { return d.icon === "phone" }) ? "Choosing a device turns the lock on. Paired devices:" : "No phone is paired yet — pair it in the Bluetooth panel first. Choosing a device turns the lock on. Other paired devices:"
             color: Qt.darker(root.fg, 1.4); font.family: root.font; font.pixelSize: Style.font.caption
           }
           Repeater {
@@ -308,15 +331,21 @@ Panel {
               text: modelData.name + (modelData.icon === "phone" ? "" : "  (not a phone)")
               fontSize: Style.font.caption
               foreground: root.fg; fontFamily: root.font; bordered: true
-              onClicked: { setProc.command = [root.dir + "walkaway", "set", modelData.mac, modelData.name]; setProc.running = true }
+              onClicked: {
+                if (setProc.running) return
+                setProc.payload = JSON.stringify({ mac: modelData.mac, name: modelData.name })
+                setProc.stdinEnabled = true
+                setProc.running = true
+              }
             }
           }
         }
 
         Text {
+          textFormat: Text.PlainText
           width: parent.width
           wrapMode: Text.Wrap
-          text: "It only locks — unlocking always needs your password, because a Bluetooth signal can be faked."
+          text: "It only locks and never unlocks, because a Bluetooth signal can be faked."
           color: Qt.darker(root.fg, 1.8); font.family: root.font; font.pixelSize: Style.font.caption
         }
       }
