@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Walk-away lock: lock the screen when your phone leaves Bluetooth range.
+
+  walkaway devices            -> JSON: paired Bluetooth devices to choose from
+  walkaway set <mac> [name]   -> use this device and turn the lock on
+  walkaway off | on           -> turn it off / on
+  walkaway tick               -> check once (Service.qml runs this every 20 s)
+  walkaway status             -> JSON state for the panel
+
+It never unlocks — only you do, with your password or fingerprint, because a
+Bluetooth signal is easy to fake. It won't lock when Bluetooth is off, before
+the phone has been seen once, or while the screen is already locked.
+Settings: ~/.config/omarchy/walkaway.json
+"""
+import json, os, re, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config/omarchy/walkaway.json")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "omarchy/walkaway.json")
+DEFAULTS = {"enabled": False, "device": "", "name": "", "awayAfterSeconds": 60, "minRssi": -90}
+
+
+def load(p, default):
+    try:
+        d = dict(default); d.update(json.load(open(p))); return d
+    except (OSError, ValueError):
+        return dict(default)
+
+
+def save(p, d):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(p + ".tmp", p)
+
+
+def bt(*args, timeout=10):
+    try:
+        return subprocess.run(["bluetoothctl", *args], capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return getattr(e, "stdout", "") or ""
+
+
+def strip(s):
+    return re.sub(r"\x1b\[[0-9;]*m", "", s or "")
+
+
+def powered():
+    return "Powered: yes" in bt("show")
+
+
+def seen(mac, min_rssi):
+    """(present, rssi): connected, or advertising with a strong enough signal."""
+    info = strip(bt("info", mac))
+    if "Connected: yes" in info:
+        return True, None
+    out = strip(bt("--timeout", "6", "scan", "on", timeout=9))
+    rssis = [int(v) for v in re.findall(re.escape(mac) + r" RSSI: 0x[0-9a-f]+ \((-?\d+)\)", out, re.I)]
+    m = re.search(r"RSSI: 0x[0-9a-f]+ \((-?\d+)\)", info)
+    if m:
+        rssis.append(int(m.group(1)))
+    best = max(rssis) if rssis else None
+    return (best is not None and best >= min_rssi), best
+
+
+def screen_locked():
+    try:
+        out = subprocess.run(["qs", "ipc", "--any-display", "-p", "/usr/share/omarchy/shell", "call", "lock", "status"],
+                             capture_output=True, text=True, timeout=5).stdout
+        return json.loads(out).get("locked") is True
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def cmd_tick():
+    c, s = load(CONF, DEFAULTS), load(STATE, {"lastSeen": 0, "rssi": None, "seenOnce": False, "lockedAt": 0})
+    if not c["enabled"] or not c["device"]:
+        return
+    s["bluetooth"] = powered()
+    if not s["bluetooth"]:
+        s["present"] = None
+        save(STATE, s); return
+    present, rssi = seen(c["device"], c["minRssi"])
+    now = time.time()
+    s["present"], s["rssi"], s["checkedAt"] = present, rssi, now
+    if present:
+        s["lastSeen"], s["seenOnce"] = now, True
+    elif s["seenOnce"] and now - s["lastSeen"] >= c["awayAfterSeconds"] and now - s.get("lockedAt", 0) > 300:
+        if not screen_locked():
+            subprocess.Popen(["omarchy", "system", "lock"])
+            s["lockedAt"] = now
+    save(STATE, s)
+
+
+def cmd_devices():
+    out = []
+    for line in strip(bt("devices", "Paired")).splitlines():
+        m = re.match(r"Device ([0-9A-F:]{17}) (.+)", line.strip())
+        if m:
+            info = strip(bt("info", m.group(1)))
+            icon = re.search(r"Icon: (\S+)", info)
+            out.append({"mac": m.group(1), "name": m.group(2), "icon": icon.group(1) if icon else "",
+                        "connected": "Connected: yes" in info})
+    out.sort(key=lambda d: (d["icon"] != "phone", d["name"]))
+    print(json.dumps(out))
+
+
+def main(a):
+    if a[:1] == ["tick"]:
+        cmd_tick()
+    elif a[:1] == ["devices"]:
+        cmd_devices()
+    elif a[:1] == ["set"] and len(a) >= 2:
+        c = load(CONF, DEFAULTS); c.update({"device": a[1].upper(), "name": " ".join(a[2:]) or a[1], "enabled": True}); save(CONF, c)
+        save(STATE, {"lastSeen": 0, "seenOnce": False, "lockedAt": 0})
+    elif a[:1] in (["on"], ["off"]):
+        c = load(CONF, DEFAULTS); c["enabled"] = a[0] == "on"; save(CONF, c)
+    elif a[:1] == ["status"]:
+        print(json.dumps({"config": load(CONF, DEFAULTS), "state": load(STATE, {})}))
+    else:
+        print(__doc__); sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

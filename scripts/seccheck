@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Daily security check for the Security bar panel.
+
+  seccheck run          -> run all checks, write ~/.cache/omarchy/seccheck.json, print it
+  seccheck fix <id>     -> apply the safe automatic fix for a check (env-perms, ssh-perms)
+
+Never prints secret values: findings name the file, line and kind of secret only.
+"""
+import glob, json, os, re, stat, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(HOME, ".cache/omarchy/seccheck.json")
+SECRET_PATTERNS = [
+    ("GitLab token", r"glpat-[A-Za-z0-9_\-]{16,}"), ("GitHub token", r"gh[pousr]_[A-Za-z0-9]{30,}"),
+    ("OpenAI/Anthropic key", r"sk-(?:ant-)?[A-Za-z0-9_\-]{20,}"), ("AWS access key", r"AKIA[0-9A-Z]{16}"),
+    ("Slack token", r"xox[baprs]-[A-Za-z0-9\-]{10,}"), ("Shopify token", r"shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}"),
+    ("Plane key", r"plane_api_[a-f0-9]{20,}"), ("Stripe key", r"(?:sk|rk)_live_[A-Za-z0-9]{20,}"),
+]
+
+
+def run(cmd, timeout=60):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def check(cid, title, status, detail, items=None, fix=None):
+    return {"id": cid, "title": title, "status": status, "detail": detail, "items": items or [], "fix": fix}
+
+
+def env_files():
+    skip = {"node_modules", ".git", "vendor", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache"}
+    out = []
+    for root in (os.path.join(HOME, "Projects"), os.path.join(HOME, "Work")):
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in skip]
+            for f in files:
+                if (f == ".env" or f.startswith(".env.")) and not re.search(r"\.(example|sample|template|dist)$", f):
+                    out.append(os.path.join(d, f))
+    return sorted(out)
+
+
+def c_updates():
+    code, out = run(["checkupdates"], timeout=90)
+    if code == 2 or (code == 0 and not out.strip()):
+        return check("updates", "System updates", "ok", "Everything is up to date.")
+    if code != 0:
+        return check("updates", "System updates", "info", "Couldn't check for updates (offline?).")
+    pkgs = out.strip().splitlines()
+    important = [p for p in pkgs if re.match(r"(linux|openssl|openssh|sudo|glibc|systemd|hyprland|brave|firefox|chromium)", p)]
+    return check("updates", "System updates", "warn" if important or len(pkgs) > 30 else "info",
+                 f"{len(pkgs)} updates waiting" + (f", including {len(important)} security-relevant" if important else "") + ".",
+                 [p.split()[0] + "  " + " ".join(p.split()[1:]) for p in (important or pkgs)[:12]],
+                 {"label": "Update now", "terminal": "omarchy update"})
+
+
+def c_firewall():
+    code, _ = run(["systemctl", "is-active", "--quiet", "ufw"])
+    if code == 0:
+        return check("firewall", "Firewall", "ok", "ufw is running.")
+    return check("firewall", "Firewall", "bad", "No firewall is running — anything listening on the network is reachable.",
+                 fix={"label": "Enable ufw", "terminal": "sudo ufw default deny incoming && sudo ufw enable && sudo systemctl enable --now ufw"})
+
+
+def c_exposed():
+    code, out = run(["ss", "-ltnpH"])
+    items = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        addr, _, port = parts[3].rpartition(":")
+        if addr.strip("[]") not in ("0.0.0.0", "*", "::"):
+            continue
+        m = re.search(r'\("([^"]+)",pid=(\d+)', line)
+        items.append(f":{port}  {m.group(1) if m else 'system service'}")
+    if not items:
+        return check("exposed", "Open to the network", "ok", "Nothing is listening on all network interfaces.")
+    fw = run(["systemctl", "is-active", "--quiet", "ufw"])[0] == 0
+    return check("exposed", "Open to the network", "info" if fw else "warn",
+                 f"{len(items)} ports listen on all interfaces" + (" (the firewall should block them from outside)." if fw else " and no firewall is running."),
+                 sorted(set(items)))
+
+
+def c_env_perms():
+    loose = [f for f in env_files() if os.stat(f).st_mode & (stat.S_IRGRP | stat.S_IROTH)]
+    if not loose:
+        return check("env-perms", ".env file permissions", "ok", "All .env files are readable only by you.")
+    return check("env-perms", ".env file permissions", "warn", f"{len(loose)} .env files can be read by other users on this computer.",
+                 [f.replace(HOME, "~") for f in loose][:15], {"label": "Make them private (chmod 600)", "action": "env-perms"})
+
+
+def c_ssh():
+    d = os.path.join(HOME, ".ssh")
+    if not os.path.isdir(d):
+        return check("ssh-perms", "SSH keys", "info", "No ~/.ssh folder.")
+    bad, nopass = [], []
+    if os.stat(d).st_mode & 0o077:
+        bad.append("~/.ssh folder")
+    for f in glob.glob(os.path.join(d, "*")):
+        if f.endswith(".pub") or os.path.basename(f) in ("known_hosts", "known_hosts.old", "config", "authorized_keys") or not os.path.isfile(f):
+            continue
+        try:
+            head = open(f, errors="ignore").read(64)
+        except OSError:
+            continue
+        if "PRIVATE KEY" not in head:
+            continue
+        if os.stat(f).st_mode & 0o077:
+            bad.append(f.replace(HOME, "~"))
+        if run(["ssh-keygen", "-y", "-P", "", "-f", f], timeout=5)[0] == 0:
+            nopass.append(f.replace(HOME, "~"))
+    if bad:
+        return check("ssh-perms", "SSH keys", "bad", "Private keys are readable by others — SSH may refuse them.", bad,
+                     {"label": "Fix permissions", "action": "ssh-perms"})
+    if nopass:
+        return check("ssh-perms", "SSH keys", "info", f"{len(nopass)} private keys have no passphrase (anyone with the file can use them).",
+                     nopass, {"label": "How to add a passphrase", "terminal": "echo 'Run: ssh-keygen -p -f <key>' ; exec bash"})
+    return check("ssh-perms", "SSH keys", "ok", "Keys are private and protected.")
+
+
+def c_plain_secrets():
+    files = [os.path.join(HOME, f) for f in (".bashrc", ".bash_profile", ".profile", ".zshrc", ".config/fish/config.fish", ".npmrc", ".gitconfig")]
+    found = []
+    for f in files:
+        try:
+            for n, line in enumerate(open(f, errors="ignore"), 1):
+                for kind, pat in SECRET_PATTERNS:
+                    if re.search(pat, line):
+                        found.append(f"{f.replace(HOME, '~')}:{n}  {kind}")
+        except OSError:
+            pass
+    if not found:
+        return check("plain-secrets", "Tokens in shell config", "ok", "No tokens found in your shell or git config files.")
+    return check("plain-secrets", "Tokens in shell config", "warn",
+                 "Tokens are written in plain text in config files. Anything that reads these files (or a screen share) can leak them.",
+                 found, {"label": "Open ~/.bashrc", "terminal": "${EDITOR:-nvim} ~/.bashrc"})
+
+
+def c_tracked_env():
+    hits = []
+    for g in glob.glob(os.path.join(HOME, "Projects", "*", ".git")) + glob.glob(os.path.join(HOME, "Projects", "New", "*", ".git")):
+        repo = os.path.dirname(g)
+        _, out = run(["git", "-C", repo, "ls-files"])
+        for f in out.splitlines():
+            base = os.path.basename(f)
+            if re.fullmatch(r"\.env(\.(local|production|prod|staging|development|dev))?", base):
+                hits.append(os.path.basename(repo) + "/" + f)
+    if not hits:
+        return check("tracked-env", ".env files in git", "ok", "No real .env files are committed.")
+    return check("tracked-env", ".env files in git", "bad", "These .env files are committed — their secrets are in the git history on the server.", hits[:15])
+
+
+def c_screen_lock():
+    try:
+        idle = json.load(open(os.path.join(HOME, ".config/omarchy/shell.json"))).get("idle", {})
+        lock = idle.get("lock")
+    except (OSError, ValueError):
+        lock = None
+    if lock in (0, False):
+        return check("screen-lock", "Screen lock", "warn", "Automatic screen lock is turned off.")
+    return check("screen-lock", "Screen lock", "ok", "The screen locks automatically when idle" + (f" ({int(lock) // 60} min)." if isinstance(lock, (int, float)) and lock else "."))
+
+
+def c_encryption():
+    _, out = run(["lsblk", "-rno", "TYPE"])
+    if "crypt" in out.split():
+        return check("disk", "Disk encryption", "ok", "Your disk is encrypted.")
+    return check("disk", "Disk encryption", "warn", "The disk isn't encrypted — a lost laptop means readable files (including .env secrets).")
+
+
+CHECKS = [c_firewall, c_tracked_env, c_ssh, c_env_perms, c_plain_secrets, c_exposed, c_screen_lock, c_encryption, c_updates]
+
+
+def cmd_run():
+    results = []
+    for fn in CHECKS:
+        try:
+            results.append(fn())
+        except Exception as e:  # one broken check must not hide the others
+            results.append(check(fn.__name__[2:], fn.__name__[2:], "info", f"Check failed: {e}"))
+    order = {"bad": 0, "warn": 1, "info": 2, "ok": 3}
+    results.sort(key=lambda c: order[c["status"]])
+    data = {"at": int(time.time()), "checks": results,
+            "bad": sum(c["status"] == "bad" for c in results), "warn": sum(c["status"] == "warn" for c in results)}
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    with open(CACHE + ".tmp", "w") as f:
+        json.dump(data, f)
+    os.replace(CACHE + ".tmp", CACHE)
+    print(json.dumps(data))
+
+
+def cmd_fix(cid):
+    if cid == "env-perms":
+        for f in env_files():
+            os.chmod(f, 0o600)
+    elif cid == "ssh-perms":
+        d = os.path.join(HOME, ".ssh")
+        os.chmod(d, 0o700)
+        for f in glob.glob(os.path.join(d, "*")):
+            if os.path.isfile(f) and not f.endswith(".pub") and "PRIVATE KEY" in open(f, errors="ignore").read(64):
+                os.chmod(f, 0o600)
+    else:
+        print(json.dumps({"error": "No automatic fix for " + cid}))
+        sys.exit(1)
+    print(json.dumps({"ok": True}))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["run"]:
+        cmd_run()
+    elif a[:1] == ["fix"] and len(a) == 2:
+        cmd_fix(a[1])
+    else:
+        print(__doc__)
+        sys.exit(2)
