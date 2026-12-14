@@ -9,8 +9,8 @@ import qs.Ui
 // buttons, and the walk-away lock settings (scripts/walkaway).
 Panel {
   id: root
-  moduleName: "techspawn.security"
-  ipcTarget: "techspawn.security"
+  moduleName: "rajshimpi.security"
+  ipcTarget: "rajshimpi.security"
   manageIpc: true
 
   readonly property string dir: decodeURIComponent(Qt.resolvedUrl("scripts/").toString().replace(/^file:\/\//, ""))

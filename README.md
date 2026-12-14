@@ -4,7 +4,7 @@ A daily security check in the Omarchy bar, with fixes that ask first, and an
 optional walk-away lock that locks the screen when your phone leaves Bluetooth
 range.
 
-Plugin id: `techspawn.security`
+Plugin id: `rajshimpi.security`
 
 This is a handful of local checks, not a security audit. A panel with no
 problems in it does not mean the computer is secure.
@@ -23,7 +23,7 @@ it; see [Fixes](#fixes) for the two optional terminal actions that ask for your
 password.
 
 If you would rather have the icon somewhere else, move it afterwards, for
-example `omarchy bar move techspawn.security --section left`.
+example `omarchy bar move rajshimpi.security --section left`.
 
 ## What it checks
 
@@ -205,7 +205,7 @@ the device.
 ## Remove
 
 ```bash
-omarchy plugin remove techspawn.security
+omarchy plugin remove rajshimpi.security
 ```
 
 This disables the plugin, which takes the icon off the bar and stops its timers,
