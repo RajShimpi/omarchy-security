@@ -13,23 +13,88 @@ Panel {
   ipcTarget: "techspawn.security"
   manageIpc: true
 
-  readonly property string dir: Qt.resolvedUrl("scripts/").toString().replace(/^file:\/\//, "")
-  readonly property string cache: Quickshell.env("HOME") + "/.cache/omarchy/seccheck.json"
+  readonly property string dir: decodeURIComponent(Qt.resolvedUrl("scripts/").toString().replace(/^file:\/\//, ""))
+  // No file is read here. The helpers read the plugin's files with a size limit
+  // and print a small, fixed set of fields; a reply longer than they can print
+  // is not parsed, and what is kept from one is cut to size again below.
+  readonly property int replyChars: 300000
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string font: root.bar ? root.bar.fontFamily : Style.font.family
 
-  property var report: ({ checks: [], bad: 0, warn: 0 })
-  property var walk: ({ config: {}, state: {} })
+  property var report: boundedReport(null)
+  property var walk: boundedWalk(null)
   property var devices: []
   property bool picking: false
   property string expanded: ""
   property string status: ""
   property string armed: ""      // check id waiting for the confirming click
+  // Asked for while one was running: run once more, so that what is shown is
+  // never the answer to an older question.
+  property bool checkAgain: false
+  property bool walkAgain: false
+  property bool reportAgain: false
 
-  readonly property int problems: (report.bad || 0) + (report.warn || 0)
+  readonly property int problems: report.bad + report.warn
+  readonly property int notChecked: report.unknown   // checks that could not be carried out
 
-  function runCheck() { if (!checkProc.running) { status = "Checking…"; checkProc.running = true } }
-  function refreshWalk() { if (!walkProc.running) walkProc.running = true }
+  function runCheck() {
+    if (checkProc.running) { checkAgain = true; return }
+    status = "Checking…"
+    checkProc.running = true
+  }
+  function refreshWalk() {
+    if (walkProc.running) walkAgain = true
+    else walkProc.running = true
+  }
+  function loadReport() {
+    if (reportProc.running) reportAgain = true
+    else reportProc.running = true
+  }
+
+  // What the model keeps of a helper's reply: the fields that are shown, a
+  // limited number of entries, and strings cut to a limited length.
+  function str(v, n) { return typeof v === "string" ? v.slice(0, n) : "" }
+  function parsed(text) {
+    try { if (text.length <= replyChars) return JSON.parse(text) } catch (e) {}
+    return null
+  }
+  function boundedReport(d) {
+    var out = { checks: [], bad: 0, warn: 0, unknown: 0, at: 0 }
+    if (!d || typeof d !== "object" || d.v !== 3 || !Array.isArray(d.checks)) return out
+    out.at = typeof d.at === "number" ? d.at : 0
+    for (var i = 0; i < d.checks.length && out.checks.length < 16; i++) {
+      var c = d.checks[i]
+      if (!c || typeof c !== "object") continue
+      var items = [], listed = Array.isArray(c.items) ? c.items : []
+      for (var j = 0; j < listed.length && j < 50; j++) items.push(str(listed[j], 300))
+      var f = c.fix && typeof c.fix === "object" ? c.fix : null
+      // Only "ok" and "info" count as answered; anything unrecognised is "not checked".
+      var status = ["bad", "warn", "info", "ok"].indexOf(c.status) >= 0 ? c.status : "unknown"
+      out.checks.push({ id: str(c.id, 40), title: str(c.title, 80), status: status, detail: str(c.detail, 600), items: items,
+                        fix: f ? { label: str(f.label, 80), action: str(f.action, 40), confirm: str(f.confirm, 80) } : null })
+      if (status !== "info" && status !== "ok") out[status]++
+    }
+    return out
+  }
+  function boundedWalk(w) {
+    var c = w && w.config && typeof w.config === "object" ? w.config : {}
+    var s = w && w.state && typeof w.state === "object" ? w.state : {}
+    return { error: !!(w && w.error),
+             config: { enabled: c.enabled === true, device: str(c.device, 17), name: str(c.name, 100),
+                       awayAfterSeconds: typeof c.awayAfterSeconds === "number" ? c.awayAfterSeconds : 0 },
+             state: { bluetooth: s.bluetooth !== false, lockFailed: s.lockFailed === true, seenOnce: s.seenOnce === true,
+                      present: s.present === true, rssi: typeof s.rssi === "number" ? s.rssi : 0,
+                      lastSeen: typeof s.lastSeen === "number" ? s.lastSeen : 0 } }
+  }
+  function boundedDevices(list) {
+    var out = []
+    for (var i = 0; Array.isArray(list) && i < list.length && out.length < 50; i++) {
+      var d = list[i], mac = d && typeof d === "object" ? str(d.mac, 18) : ""
+      if (/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac))
+        out.push({ mac: mac, name: str(d.name, 100) || "Unnamed device", icon: str(d.icon, 40), connected: d.connected === true })
+    }
+    return out
+  }
 
   function applyFix(c) {
     if (!c.fix) return
@@ -48,45 +113,63 @@ Panel {
     }
   }
 
-  function statusColor(s) { return s === "bad" ? "#e5484d" : s === "warn" ? "#f76b15" : s === "info" ? "#3e9bff" : "#30a46c" }
-  function statusIcon(s) { return s === "bad" ? "󰅙" : s === "warn" ? "󰀦" : s === "info" ? "󰋼" : "󰄬" }
+  // Only "ok" is drawn as passed; anything else unrecognised counts as not checked.
+  function statusColor(s) { return s === "bad" ? "#e5484d" : s === "warn" ? "#f76b15" : s === "info" ? "#3e9bff" : s === "ok" ? "#30a46c" : "#8b8d98" }
+  function statusIcon(s) { return s === "bad" ? "󰅙" : s === "warn" ? "󰀦" : s === "info" ? "󰋼" : s === "ok" ? "󰄬" : "󰋗" }
   function ago(ts) {
     if (!ts) return "never"
     var s = Date.now() / 1000 - ts
     return s < 3600 ? Math.max(1, Math.floor(s / 60)) + " min ago" : s < 86400 ? Math.floor(s / 3600) + " h ago" : Math.floor(s / 86400) + " d ago"
   }
 
-  onOpenedChanged: if (opened) { status = ""; picking = false; armed = ""; reportFile.reload(); refreshWalk() }
+  onOpenedChanged: if (opened) { status = ""; picking = false; armed = ""; loadReport(); refreshWalk() }
 
+  // The saved report is only watched here, so that the daily check shows on
+  // the bar; "seccheck report" reads it.
   FileView {
-    id: reportFile
-    path: root.cache
+    path: Quickshell.env("HOME") + "/.cache/omarchy/seccheck.json"
+    preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: reload()
-    onLoaded: { try { root.report = JSON.parse(text()) } catch (e) {} }
+    onFileChanged: root.loadReport()
+  }
+  Process {
+    id: reportProc
+    command: [root.dir + "seccheck", "report"]
+    running: true
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.report = root.boundedReport(root.parsed(text)) }
+    onExited: if (root.reportAgain) { root.reportAgain = false; Qt.callLater(root.loadReport) }
   }
 
-  Process { id: checkProc; command: [root.dir + "seccheck", "run"]; onExited: { root.status = ""; reportFile.reload() } }
+  Process {
+    id: checkProc
+    command: [root.dir + "seccheck", "run"]
+    onExited: function(code) {
+      root.status = code === 0 ? "" : "The check did not finish. This is the last saved result."
+      root.loadReport()
+      if (root.checkAgain) { root.checkAgain = false; Qt.callLater(root.runCheck) }
+    }
+  }
   Process { id: fixProc; onExited: function(code) { root.runCheck(); root.status = code === 0 ? "Permissions updated. Checking again…" : "Some permissions couldn't be changed." } }
   Process {
     id: walkProc
     command: [root.dir + "walkaway", "status"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: { try { root.walk = JSON.parse(text) } catch (e) {} } }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: { var w = root.parsed(text); if (w && typeof w === "object") root.walk = root.boundedWalk(w) } }
+    onExited: if (root.walkAgain) { root.walkAgain = false; Qt.callLater(root.refreshWalk) }
   }
   Process {
     id: devProc
     command: [root.dir + "walkaway", "devices"]
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: { try { root.devices = JSON.parse(text) } catch (e) {} } }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.devices = root.boundedDevices(root.parsed(text)) }
   }
-  Process { id: toggleProc; onExited: root.refreshWalk() }
+  Process { id: toggleProc; onExited: function(code) { if (code !== 0) root.status = "The walk-away lock couldn't be changed."; root.refreshWalk() } }
   // The device goes over stdin, so its address and name stay out of process arguments.
   Process {
     id: setProc
     property string payload: ""
     command: [root.dir + "walkaway", "set"]
     onStarted: { write(payload + "\n"); payload = ""; stdinEnabled = false }
-    onExited: { root.picking = false; root.refreshWalk() }
+    onExited: function(code) { if (code !== 0) root.status = "The device couldn't be saved."; root.picking = false; root.refreshWalk() }
   }
   Timer { interval: 5000; repeat: true; running: root.opened; onTriggered: root.refreshWalk() }
 
@@ -98,7 +181,7 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.report.bad > 0 ? "󰒙" : "󰒃"
-    tooltipText: root.problems > 0 ? root.problems + " security issue(s)" : "Security: all good"
+    tooltipText: root.problems > 0 ? root.problems + " security issue(s)" : root.notChecked > 0 ? "Security: " + root.notChecked + " check(s) could not be done" : root.report.at > 0 ? "Security: no problems found" : "Security: not checked yet"
     onPressed: function(b) { root.toggle() }
 
     Rectangle {
@@ -159,7 +242,7 @@ Panel {
               Text { textFormat: Text.PlainText; text: "Security"; color: root.fg; font.family: root.font; font.pixelSize: Style.font.title; font.bold: true }
               Text {
                 textFormat: Text.PlainText
-                text: (root.report.bad + " problems · " + root.report.warn + " warnings · checked " + root.ago(root.report.at)).toUpperCase()
+                text: (root.report.bad + " problems · " + root.report.warn + " warnings · " + (root.notChecked > 0 ? root.notChecked + " not checked · " : "") + "checked " + root.ago(root.report.at)).toUpperCase()
                 color: Qt.darker(root.fg, 1.4); font.family: root.font; font.pixelSize: Style.font.caption; font.bold: true; font.letterSpacing: 1.2
               }
             }
@@ -188,7 +271,7 @@ Panel {
           spacing: Style.space(4)
 
           Repeater {
-            model: root.report.checks || []
+            model: root.report.checks
             delegate: Rectangle {
               id: chk
               required property var modelData
@@ -279,11 +362,13 @@ Panel {
               wrapMode: Text.Wrap
               color: Qt.darker(root.fg, 1.4); font.family: root.font; font.pixelSize: Style.font.caption
               text: {
-                var c = root.walk.config || {}, s = root.walk.state || {}
+                var c = root.walk.config, s = root.walk.state
+                if (root.walk.error) return "~/.config/omarchy/walkaway.json can't be read, so the walk-away lock is off. Fix or delete that file."
                 if (!c.device) return "Locks the screen when your phone leaves Bluetooth range. Pair your phone in Bluetooth settings, then choose it here."
                 var line = "Phone: " + c.name + " · locks after " + c.awayAfterSeconds + " s away"
                 if (!c.enabled) return line + " · off"
-                if (s.bluetooth === false) return line + " · Bluetooth is off, so it can't lock"
+                if (!s.bluetooth) return line + " · Bluetooth is off or not available, so it can't lock"
+                if (s.lockFailed) return line + " · the last attempt to lock the screen failed"
                 if (!s.seenOnce) return line + " · waiting to see the phone once"
                 return line + " · " + (s.present ? "phone nearby" + (s.rssi ? " (" + s.rssi + " dBm)" : "") : "phone not seen " + root.ago(s.lastSeen))
               }
@@ -294,7 +379,8 @@ Panel {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             foreground: root.fg
-            checked: !!(root.walk.config && root.walk.config.enabled)
+            checked: root.walk.config.enabled
+            busy: toggleProc.running
             onToggled: {
               if (!root.walk.config.device) { root.picking = true; devProc.running = true; return }
               toggleProc.command = [root.dir + "walkaway", checked ? "off" : "on"]
@@ -304,7 +390,7 @@ Panel {
         }
 
         Button {
-          text: root.picking ? "Cancel" : (root.walk.config && root.walk.config.device ? "Choose another device" : "Choose your phone")
+          text: root.picking ? "Cancel" : (root.walk.config.device ? "Choose another device" : "Choose your phone")
           iconText: "󰄜"
           fontSize: Style.font.caption
           foreground: root.fg; fontFamily: root.font; bordered: true

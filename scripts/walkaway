@@ -5,7 +5,8 @@
   walkaway set                -> use the device given as JSON {"mac", "name"} on
                                  standard input and turn the lock on
   walkaway off | on           -> turn it off / on
-  walkaway tick               -> check once (Service.qml runs this every 20 s)
+  walkaway tick               -> check once (Service.qml runs this every 20 s
+                                 while the lock is on)
   walkaway status             -> JSON state for the panel
 
 Device addresses and names are never passed as process arguments: they are read
@@ -15,65 +16,353 @@ It never unlocks — only you do, with your password or fingerprint, because a
 Bluetooth signal is easy to fake. It won't lock when Bluetooth is off, before
 the phone has been seen once, or while the screen is already locked.
 Settings: ~/.config/omarchy/walkaway.json
+
+This is not a program that stays running: every command, "tick" included, does
+one thing and ends. Time limits, all on this side (nothing depends on the
+panel's timers): the first thing a run does is set an alarm with the default
+action, so the kernel ends the process HARD_SECONDS after it started, whatever
+it is doing. Before that, no command is started after RUN_SECONDS, every
+command is stopped at a limit of its own, and every command is also run under
+"timeout --kill-after", so that it ends a few seconds after that limit even if
+this process is gone.
+
+The lock (an empty file that is only ever opened read-only, never truncated)
+is held just for reading the settings and state and saving them: at most
+LOCK_SECONDS, after which the kernel ends the holder. No command is run while
+it is held, the descriptor is close-on-exec so that no command can inherit it,
+and it is let go before the screen is locked.
 """
-import json, os, re, stat, subprocess, sys, tempfile, time
+import contextlib, fcntl, json, os, re, secrets, select, signal, stat, subprocess, sys, time
+
+HARD_SECONDS = 60        # the kernel ends the run then (SIGALRM, default action)
+if __name__ == "__main__":
+    signal.alarm(HARD_SECONDS)
 
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config/omarchy/walkaway.json")
-STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "omarchy/walkaway.json")
+STATE_HOME = os.environ.get("XDG_STATE_HOME", "")
+STATE = os.path.join(STATE_HOME if os.path.isabs(STATE_HOME) else os.path.join(HOME, ".local/state"), "omarchy/walkaway.json")
+LOCK_NAME = "omarchy-walkaway.lock"
 DEFAULTS = {"enabled": False, "device": "", "name": "", "awayAfterSeconds": 60, "minRssi": -90}
+MAC = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
+# Limits. Whatever is read is cut to size before it is parsed.
+RUN_SECONDS = 45         # no command is started after this, so that a run ends before HARD_SECONDS
+LOCK_SECONDS = 5         # the lock is held no longer: the kernel ends a holder that takes more
+FILE_BYTES = 65536       # the settings or the state file, when read and when written
+OUTPUT_BYTES = 4 << 20   # taken from the output of one command
+MAX_DEVICES = 50         # paired devices offered in the panel
+SWEEP_NAMES = 10000      # entries of a folder looked through for leftover temporary files
+DEADLINE = time.monotonic() + RUN_SECONDS
+SPARE_SECONDS = 5        # what "timeout" allows a command beyond the limit it is stopped at from here
+TIMEOUT_CODES = (124, 125, 126, 127, 137)
 
 
-def load(p, default):
+class Unreadable(Exception):
+    """The settings file is there but can't be used. Nothing is written then."""
+
+
+def clean(text, limit=100):
+    """One printable line of at most limit characters: a Bluetooth name can hold anything."""
+    return "".join(c if c.isprintable() else "?" for c in text[:limit])
+
+
+def number(value, default):
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < float("inf")
+    return value if ok else default
+
+
+def stop(p):
+    """End a command of ours that is still running, with its children: SIGTERM
+    first, then SIGKILL. start_new_session gave it a process group of its own,
+    and it is only signalled while the command itself has not been collected,
+    so nothing else can be hit. A command that has finished is left alone."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if p.poll() is not None:
+            break
+        try:
+            os.killpg(p.pid, sig)
+            p.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if p.stdout:
+        p.stdout.close()
+
+
+def limited(cmd, seconds):
+    """cmd under "timeout --kill-after", with SPARE_SECONDS more than the limit
+    it is stopped at from here: it ends by itself, with what it started, if
+    this process is no longer there to stop it."""
+    return ["timeout", "--kill-after=2", f"{seconds + SPARE_SECONDS:.1f}", *cmd]
+
+
+def run(cmd, timeout, output=True):
+    """(exit code, stdout). The code is None when the command could not be
+    started, did not finish in time or printed more than OUTPUT_BYTES. No
+    command outlives its timeout or the limit for the whole run."""
+    end = min(time.monotonic() + timeout, DEADLINE)
+    limit = end - time.monotonic()
+    if limit <= 0:
+        return None, ""
     try:
-        d = dict(default); d.update(json.load(open(p))); return d
-    except (OSError, ValueError):
-        return dict(default)
+        p = subprocess.Popen(limited(cmd, limit), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE if output else subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None, ""
+    raw = b""
+    try:
+        if not output:
+            code = p.wait(timeout=limit)
+            return (None if code in TIMEOUT_CODES else code), ""
+        while len(raw) <= OUTPUT_BYTES and time.monotonic() < end:
+            # Done when the command has exited and nothing more is waiting to be
+            # read, even if something it started still holds its output open.
+            done = p.poll() is not None
+            if select.select([p.stdout], [], [], 0 if done else max(0, min(0.2, end - time.monotonic())))[0]:
+                chunk = os.read(p.stdout.fileno(), 65536)
+                raw += chunk
+                done = not chunk
+            if done and len(raw) <= OUTPUT_BYTES:
+                code = p.wait(timeout=max(0.1, end - time.monotonic()))
+                # What "timeout" answers when the command ran out of time or could not be run.
+                return (None, "") if code in TIMEOUT_CODES else (code, raw.decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        stop(p)
+    return None, ""
+
+
+def read_json(p):
+    """The JSON object in p; {} when p is missing or empty. At most FILE_BYTES
+    are read, and a larger file is not parsed."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise Unreadable(f"{p} can't be read ({e.strerror})")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Unreadable(f"{p} is not a regular file")
+        raw = b""
+        while len(raw) <= FILE_BYTES:
+            chunk = os.read(fd, FILE_BYTES + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError as e:
+        raise Unreadable(f"{p} can't be read ({e.strerror})")
+    finally:
+        os.close(fd)
+    if not raw.strip():
+        return {}
+    try:
+        d = json.loads(raw) if len(raw) <= FILE_BYTES else None
+    except ValueError:
+        d = None
+    if not isinstance(d, dict):
+        raise Unreadable(f"{p} is not a JSON object of at most {FILE_BYTES} bytes")
+    return d
+
+
+def own_folder(path):
+    """An open descriptor for path, which has to be a real folder (not a link)
+    that belongs to us. Files are then created and replaced through it, so
+    nothing can be swapped in between the check and the write."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        raise PermissionError(f"{path} is not a folder of ours")
+    return fd
 
 
 def save(p, d):
-    folder = os.path.dirname(p)
+    """Write d to p as a private file, in one step: a new temporary file inside
+    the folder, renamed over p. Nothing that exists is opened for writing, so a
+    link at p is replaced and never written through."""
+    text = json.dumps(d, indent=2)
+    if len(text) > FILE_BYTES:  # it could not be read back
+        raise OSError(f"{p} would be larger than {FILE_BYTES} bytes")
+    folder, name = os.path.split(p)
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    p = os.path.realpath(p)
-    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(p) + ".", dir=os.path.dirname(p))  # 0600
+    folder_fd = own_folder(folder)
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(d, f, indent=2)
-        os.replace(tmp, p)
+        tmp = "." + name + "." + secrets.token_hex(4)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder_fd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.replace(tmp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=folder_fd)
+            raise
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        os.close(folder_fd)
+
+
+def leftovers(path):
+    """Temporary files of a save of path that was interrupted (and the fixed
+    name older versions used), among the first SWEEP_NAMES entries of its folder."""
+    folder, name = os.path.split(path)
+    found = [path + ".tmp"]
+    try:
+        with os.scandir(folder) as entries:
+            for n, entry in enumerate(entries):
+                if n >= SWEEP_NAMES:
+                    break
+                if entry.name.startswith("." + name + ".") and len(entry.name) == len(name) + 10:
+                    found.append(entry.path)
+    except OSError:
+        pass
+    return found
 
 
 def tighten():
-    """0600 for the settings and state files, including ones older versions left."""
+    """0600 for the settings and state files, including ones older versions left.
+    Symlinks are not followed: only a regular file of ours at the path is changed."""
     for p in (CONF, STATE):
+        for tmp in leftovers(p):
+            try:
+                st = os.lstat(tmp)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and time.time() - st.st_mtime > 60:
+                    os.unlink(tmp)
+            except OSError:
+                pass
         try:
-            os.unlink(p + ".tmp")
-        except FileNotFoundError:
-            pass
-        try:
-            fd = os.open(os.path.realpath(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError:
             continue
         try:
             st = os.fstat(fd)
-            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
-                os.fchmod(fd, 0o600)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) & ~0o600:
+                os.fchmod(fd, stat.S_IMODE(st.st_mode) & 0o600)
+        except OSError:
+            pass
         finally:
             os.close(fd)
 
 
+def lock_folder():
+    """$XDG_RUNTIME_DIR when that is a private folder of ours, else the folder
+    of the state file. Never a shared folder such as /tmp."""
+    d = os.environ.get("XDG_RUNTIME_DIR", "")
+    try:
+        st = os.lstat(d)
+        if os.path.isabs(d) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+            return d
+    except OSError:
+        pass
+    return os.path.dirname(STATE)
+
+
+@contextlib.contextmanager
+def locked(wait=10):
+    """Hold the lock that every read-change-write of the settings and state
+    takes. Raises OSError when it can't be had; the caller then writes nothing.
+
+    Only two small files are read and written while it is held, and no command
+    is run. The step has LOCK_SECONDS: the alarm is brought forward to then, so
+    a holder that hangs on a file is ended by the kernel, which frees the lock.
+    The descriptor is close-on-exec, so nothing this program starts inherits it."""
+    folder = lock_folder()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    folder_fd = own_folder(folder)
+    try:
+        # Read-only and never truncated: the lock file is only held, not written.
+        fd = os.open(LOCK_NAME, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600,
+                     dir_fd=folder_fd)
+    finally:
+        os.close(folder_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError(f"{os.path.join(folder, LOCK_NAME)} is not a file of ours")
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise TimeoutError(f"{os.path.join(folder, LOCK_NAME)} is held by another walkaway command")
+                time.sleep(0.05)
+        # The alarm of the whole run, brought forward for this step and put back after it.
+        began = time.monotonic()
+        rest = signal.getitimer(signal.ITIMER_REAL)[0]
+        signal.setitimer(signal.ITIMER_REAL, min(LOCK_SECONDS, rest) if rest else LOCK_SECONDS)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, max(0.01, rest - (time.monotonic() - began)) if rest else 0)
+    finally:
+        os.close(fd)  # which also lets go of the lock
+
+
+def settings():
+    """(what the file holds over the defaults, the same made safe to use).
+    Raises Unreadable rather than fall back to the defaults: a file that can't
+    be read must not be overwritten with them."""
+    raw = dict(DEFAULTS)
+    raw.update(read_json(CONF))
+    mac = raw["device"].upper() if isinstance(raw["device"], str) else ""
+    return raw, {"enabled": raw["enabled"] is True,
+                 "device": mac if MAC.fullmatch(mac) else "",
+                 "name": clean(raw["name"]) if isinstance(raw["name"], str) else "",
+                 "awayAfterSeconds": max(0, number(raw["awayAfterSeconds"], DEFAULTS["awayAfterSeconds"])),
+                 "minRssi": number(raw["minRssi"], DEFAULTS["minRssi"])}
+
+
+def fresh(mac):
+    return {"device": mac, "lastSeen": 0, "seenOnce": False, "lockedAt": 0}
+
+
+def state(mac):
+    """What is known about this device: the fields this program writes, and
+    nothing else the file may hold. State that can't be read, or is about
+    another device, counts for nothing: the device then has to be seen again."""
+    try:
+        saved = read_json(STATE)
+    except Unreadable:
+        saved = {}
+    if saved.get("device", mac) != mac:
+        saved = {}
+    s = fresh(mac)
+    s.update(lastSeen=number(saved.get("lastSeen"), 0), lockedAt=number(saved.get("lockedAt"), 0),
+             seenOnce=saved.get("seenOnce") is True)
+    for key in ("bluetooth", "present", "lockFailed"):
+        if isinstance(saved.get(key), bool):
+            s[key] = saved[key]
+    for key in ("rssi", "checkedAt"):
+        if number(saved.get(key), None) is not None:
+            s[key] = saved[key]
+    return s
+
+
+def update(mac, change):
+    """Apply change(settings, state) to the state as it is now, and save it.
+    Does nothing and returns False when the lock was switched off or given
+    another device while this run was looking: its result is then out of date."""
+    with locked():
+        c = settings()[1]
+        if not c["enabled"] or c["device"] != mac:
+            return False
+        s = state(mac)
+        change(c, s)
+        save(STATE, s)
+        return True
+
+
 def bluez():
     """Every BlueZ object as {path: {interface: {property: value}}}; {} on failure."""
+    code, out = run(["busctl", "--system", "--auto-start=no", "--json=short", "call", "org.bluez", "/",
+                     "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], timeout=10)
     try:
-        r = subprocess.run(["busctl", "--system", "--auto-start=no", "--json=short", "call", "org.bluez", "/",
-                            "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
-                           capture_output=True, text=True, timeout=10)
-        objects = json.loads(r.stdout)["data"][0]
+        objects = json.loads(out)["data"][0] if code == 0 else {}
         return {path: {iface: {k: v.get("data") for k, v in props.items()} for iface, props in ifaces.items()}
                 for path, ifaces in objects.items()}
-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.TimeoutExpired):
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         return {}
 
 
@@ -98,11 +387,13 @@ def seen(mac, min_rssi):
     if connected:
         return True, None
     # BlueZ only reports signal strength while a discovery is running.
-    try:
-        scan = subprocess.Popen(["bluetoothctl", "--timeout", "6", "scan", "on"], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        scan = None
+    scan = None
+    if DEADLINE - time.monotonic() > 12:
+        try:
+            scan = subprocess.Popen(limited(["bluetoothctl", "--timeout", "6", "scan", "on"], 10), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
     try:
         for _ in range(5 if scan else 0):
             time.sleep(1)
@@ -114,77 +405,122 @@ def seen(mac, min_rssi):
     finally:
         if scan:
             try:
-                scan.wait(timeout=5)
+                scan.wait(timeout=max(0, min(5, DEADLINE - time.monotonic())))
             except subprocess.TimeoutExpired:
-                scan.kill()
-                scan.wait()
+                pass
+            stop(scan)  # our own child, by its handle
     return (best is not None and best >= min_rssi), best
 
 
 def screen_locked():
-    try:
-        out = subprocess.run(["qs", "ipc", "--any-display", "-p", "/usr/share/omarchy/shell", "call", "lock", "status"],
-                             capture_output=True, text=True, timeout=5).stdout
-        return json.loads(out).get("locked") is True
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return False
+    """True or False from the shell's lock service; None when it gives no answer."""
+    return {"true": True, "false": False}.get(run(["omarchy-shell", "lock", "isLocked"], timeout=5)[1].strip())
+
+
+def lock_screen():
+    """Lock, then ask the shell whether it did: `omarchy system lock` has no
+    exit status to go by. True: locked now. False: it is not. None: it already was."""
+    if screen_locked() is True:
+        return None
+    run(["omarchy", "system", "lock"], timeout=20, output=False)
+    for _ in range(6):
+        if screen_locked() is True:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def cmd_tick():
-    c, s = load(CONF, DEFAULTS), load(STATE, {"lastSeen": 0, "rssi": None, "seenOnce": False, "lockedAt": 0})
+    c = settings()[1]
     if not c["enabled"] or not c["device"]:
         return
-    s["bluetooth"] = powered()
-    if not s["bluetooth"]:
-        s["present"] = None
-        save(STATE, s); return
-    present, rssi = seen(c["device"], c["minRssi"])
+    mac = c["device"]
+    bluetooth = powered()
+    # The slow part runs without the lock, so the panel never waits for a scan.
+    present, rssi = seen(mac, c["minRssi"]) if bluetooth else (None, None)
     now = time.time()
-    s["present"], s["rssi"], s["checkedAt"] = present, rssi, now
-    if present:
-        s["lastSeen"], s["seenOnce"] = now, True
-    elif s["seenOnce"] and now - s["lastSeen"] >= c["awayAfterSeconds"] and now - s.get("lockedAt", 0) > 300:
-        if not screen_locked():
-            subprocess.Popen(["omarchy", "system", "lock"])
-            s["lockedAt"] = now
-    save(STATE, s)
+    due = False
+
+    def record(c, s):
+        nonlocal due
+        s.update(bluetooth=bluetooth, present=present, rssi=rssi, checkedAt=now)
+        if present:
+            s.update(lastSeen=now, seenOnce=True, lockFailed=False)
+        due = (present is False and s["seenOnce"] and now - s["lastSeen"] >= c["awayAfterSeconds"]
+               and now - s["lockedAt"] > 300)
+
+    if not update(mac, record) or not due:
+        return
+    done = lock_screen()
+    if done is not None:
+        # A failed lock is recorded as failed and tried again at the next tick.
+        update(mac, lambda c, s: s.update(lockedAt=now if done else s["lockedAt"], lockFailed=not done))
 
 
 def cmd_devices():
-    out = [{"mac": str(d.get("Address", "")), "name": str(d.get("Alias") or d.get("Name") or "Unnamed device"),
-            "icon": str(d.get("Icon") or ""), "connected": d.get("Connected") is True}
-           for d in interfaces("org.bluez.Device1") if d.get("Paired") is True]
+    out = []
+    for d in interfaces("org.bluez.Device1"):
+        mac = str(d.get("Address", "")).upper()
+        if d.get("Paired") is True and MAC.fullmatch(mac):
+            out.append({"mac": mac, "name": clean(str(d.get("Alias") or d.get("Name") or "")) or "Unnamed device",
+                        "icon": clean(str(d.get("Icon") or ""), 40), "connected": d.get("Connected") is True})
     out.sort(key=lambda d: (d["icon"] != "phone", d["name"]))
-    print(json.dumps(out))
+    print(json.dumps(out[:MAX_DEVICES]))
 
 
 def cmd_set():
     try:
-        d = json.loads(sys.stdin.readline())
+        d = json.loads(sys.stdin.readline(FILE_BYTES))
         mac = str(d["mac"]).upper()
-        name = str(d.get("name") or mac)[:100]
+        name = clean(str(d.get("name") or mac))
     except (ValueError, KeyError, TypeError, AttributeError):
         sys.exit('walkaway set expects {"mac": "...", "name": "..."} on standard input')
-    if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", mac):
+    if not MAC.fullmatch(mac):
         sys.exit("walkaway: not a Bluetooth address")
-    c = load(CONF, DEFAULTS); c.update({"device": mac, "name": name, "enabled": True}); save(CONF, c)
-    save(STATE, {"lastSeen": 0, "seenOnce": False, "lockedAt": 0})
+    with locked():
+        raw = settings()[0]
+        raw.update({"device": mac, "name": name, "enabled": True})
+        save(CONF, raw)
+        save(STATE, fresh(mac))
+
+
+def cmd_switch(on):
+    with locked():
+        raw = settings()[0]
+        raw["enabled"] = on
+        save(CONF, raw)
+
+
+def cmd_status():
+    try:
+        c = settings()[1]
+    except Unreadable:
+        # The panel says so; the lock stays off until the file is fixed.
+        print(json.dumps({"config": dict(DEFAULTS), "state": {}, "error": "settings"}))
+        return
+    print(json.dumps({"config": c, "state": state(c["device"]) if c["device"] else {}}))
 
 
 def main(a):
+    if a not in (["tick"], ["devices"], ["set"], ["on"], ["off"], ["status"]):
+        print(__doc__)
+        sys.exit(2)
     tighten()
-    if a == ["tick"]:
-        cmd_tick()
-    elif a == ["devices"]:
-        cmd_devices()
-    elif a == ["set"]:
-        cmd_set()
-    elif a in (["on"], ["off"]):
-        c = load(CONF, DEFAULTS); c["enabled"] = a[0] == "on"; save(CONF, c)
-    elif a == ["status"]:
-        print(json.dumps({"config": load(CONF, DEFAULTS), "state": load(STATE, {})}))
-    else:
-        print(__doc__); sys.exit(2)
+    try:
+        if a == ["tick"]:
+            cmd_tick()
+        elif a == ["devices"]:
+            cmd_devices()
+        elif a == ["set"]:
+            cmd_set()
+        elif a == ["status"]:
+            cmd_status()
+        else:
+            cmd_switch(a == ["on"])
+    except Unreadable as e:
+        sys.exit(f"walkaway: {e}. Fix or delete it; nothing was changed.")
+    except OSError as e:  # the lock or a write
+        sys.exit(f"walkaway: {e}")
 
 
 if __name__ == "__main__":

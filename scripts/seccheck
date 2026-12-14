@@ -2,23 +2,62 @@
 """Daily security check for the Security bar panel.
 
   seccheck run              -> run all checks, write ~/.cache/omarchy/seccheck.json, print it
+  seccheck report           -> print the saved report ({} when there is none that can be used)
   seccheck fix <id>         -> remove group/other access (env-perms, ssh-perms)
   seccheck terminal <id>    -> interactive fix in a terminal: firewall, update,
                                ssh-help, edit-secrets (asks before changing anything)
   seccheck tighten          -> make the plugin's own files private (every command does)
 
 Never prints secret values: findings name the file, line and kind of secret only.
+A check that could not be carried out is reported as "unknown", never as "ok".
 Settings (optional, read only): ~/.config/omarchy/security.json {"roots": [...]}
+
+Time limits, all on this side (nothing depends on the panel's timers): the first
+thing a run does is set an alarm with the default action, so the kernel ends
+the process HARD_SECONDS after it started, whatever it is doing. Before that,
+no new work is started after RUN_SECONDS, every command is stopped at a limit
+of its own, and every command is also run under "timeout --kill-after", so
+that it ends a few seconds after that limit even if this process is gone. No
+lock is taken: the report is saved by renaming a complete file over the old
+one.
+
+The one exception is "seccheck terminal": it runs in a terminal in front of a
+person, waits for their answer and then runs what they agreed to (the firewall
+commands, an update or their editor), which has no sensible limit. Its alarm
+is switched off when it starts to wait; it holds no lock and writes no file.
 """
-import glob, json, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time
+import functools, json, os, re, secrets, select, shlex, shutil, signal, stat, subprocess, sys, time
+
+HARD_SECONDS = 170         # the kernel ends the run then (SIGALRM, default action)
+if __name__ == "__main__":
+    signal.alarm(HARD_SECONDS)
 
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(HOME, ".cache/omarchy/seccheck.json")
 SETTINGS = os.path.join(HOME, ".config/omarchy/security.json")
+SHELL_JSON = os.path.join(HOME, ".config/omarchy/shell.json")
+STAY_AWAKE = os.path.join(HOME, ".local/state/omarchy/indicators/stay-awake")
 UFW_CONF = "/etc/ufw/ufw.conf"
-REPORT_VERSION = 2
+REPORT_VERSION = 3
 DEFAULT_ROOTS = ["~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Work", "~/work"]
 REPO_DEPTH = 3
+# Limits. Whatever is read is cut to size before it is parsed, and whatever is
+# collected is counted while it is collected.
+RUN_SECONDS = 150          # no new work is started after this, so that a run ends before HARD_SECONDS
+WALK_DIRS = 100000         # folders one search enters, over all project folders
+WALK_NAMES = 1000000       # folder entries (file and folder names) one search lists
+WALK_DEPTH = 12            # folder levels below a project folder
+MAX_ROOTS = 32             # project folders taken from the settings
+MAX_FOUND = 2000           # files, repositories or findings one check collects
+CONFIG_BYTES = 1 << 20     # read from one settings or config file
+OUTPUT_BYTES = 4 << 20     # taken from the output of one command
+REPORT_BYTES = 256 << 10   # the saved report, when written and when read
+MAX_CHECKS, MAX_ITEMS = 16, 50
+SWEEP_NAMES = 10000        # entries of a folder looked through for leftover temporary files
+DEADLINE = time.monotonic() + RUN_SECONDS
+SPARE_SECONDS = 5          # what "timeout" allows a command beyond the limit it is stopped at from here
+TIMEOUT_CODES = (124, 125, 126, 127, 137)
+ORDER = {"bad": 0, "warn": 1, "unknown": 2, "info": 3, "ok": 4}
 SKIP_DIRS = {"node_modules", ".git", "vendor", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".cache"}
 SECRET_FILES = (".bashrc", ".bash_profile", ".profile", ".zshrc", ".config/fish/config.fish", ".npmrc", ".gitconfig")
 FIREWALL_COMMANDS = [["sudo", "ufw", "default", "deny", "incoming"], ["sudo", "ufw", "enable"],
@@ -31,13 +70,62 @@ SECRET_PATTERNS = [
 ]
 
 
-def run(cmd, timeout=60, env=None):
+class Unknown(Exception):
+    """A check could not be carried out. The message is shown in the panel."""
+
+
+def stop(p):
+    """End a command of ours that is still running, with its children: SIGTERM
+    first, so that it can clean up, then SIGKILL. start_new_session gave it a
+    process group of its own, and it is only signalled while the command itself
+    has not been collected, so nothing else can be hit."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if p.poll() is not None:
+            break
+        try:
+            os.killpg(p.pid, sig)
+            p.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    p.stdout.close()
+
+
+def run(cmd, timeout=20, env=None):
+    """(exit code, stdout). The code is None when the command could not be
+    started, did not finish in time or printed more than OUTPUT_BYTES, so that
+    is never mistaken for an answer.
+
+    The command is watched from here and stopped at its limit, SIGTERM first.
+    It is also run under "timeout --kill-after" with SPARE_SECONDS more, so
+    that it ends by itself if this process is no longer there to stop it."""
+    end = min(time.monotonic() + timeout, DEADLINE)
+    limit = end - time.monotonic()
+    if limit <= 0:
+        return None, ""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                           env=env, stdin=subprocess.DEVNULL)
-        return r.returncode, r.stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return 1, ""
+        p = subprocess.Popen(["timeout", "--kill-after=2", f"{limit + SPARE_SECONDS:.1f}", *cmd], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+    except OSError:
+        return None, ""
+    raw = b""
+    try:
+        while len(raw) <= OUTPUT_BYTES and time.monotonic() < end:
+            # Done when the command has exited and nothing more is waiting to be
+            # read, even if something it started still holds its output open.
+            done = p.poll() is not None
+            if select.select([p.stdout], [], [], 0 if done else max(0, min(0.2, end - time.monotonic())))[0]:
+                chunk = os.read(p.stdout.fileno(), 65536)
+                raw += chunk
+                done = not chunk
+            if done and len(raw) <= OUTPUT_BYTES:
+                code = p.wait(timeout=max(0.1, end - time.monotonic()))
+                # What "timeout" answers when the command ran out of time or could not be run.
+                return (None, "") if code in TIMEOUT_CODES else (code, raw.decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        stop(p)
+    return None, ""
 
 
 def check(cid, title, status, detail, items=None, fix=None):
@@ -48,8 +136,31 @@ def short(path):
     return "~" + path[len(HOME):] if path.startswith(HOME + os.sep) else path
 
 
+def clean(text, limit=300):
+    """One printable line of at most limit characters: file and process names
+    can hold anything."""
+    return "".join(c if c.isprintable() else "?" for c in text[:limit]) if isinstance(text, str) else ""
+
+
 def listed(items, limit=15):
-    return items[:limit] + ([f"... and {len(items) - limit} more"] if len(items) > limit else [])
+    return [clean(i) for i in items[:limit]] + ([f"... and {len(items) - limit} more"] if len(items) > limit else [])
+
+
+def read_text(path, limit=CONFIG_BYTES, follow=True):
+    """(text, whether that is all of it): at most limit bytes of a regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow else os.O_NOFOLLOW))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(path + " is not a regular file")
+        raw = b""
+        while len(raw) <= limit:
+            chunk = os.read(fd, limit + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        os.close(fd)
+    return raw[:limit].decode("utf-8", "replace"), len(raw) <= limit
 
 
 def mode_of(path, follow=False):
@@ -59,13 +170,13 @@ def mode_of(path, follow=False):
     return stat.S_IMODE(st.st_mode), ours
 
 
-def restrict(path, mask=0o700, follow=False):
+def restrict(path, mask=0o700, follow=False, folders=True):
     """Keep only the bits in mask. Returns True when something changed."""
     flags = os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW)
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
-        if st.st_uid != os.getuid() or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        if st.st_uid != os.getuid() or not (stat.S_ISREG(st.st_mode) or (folders and stat.S_ISDIR(st.st_mode))):
             raise PermissionError(path)
         old = stat.S_IMODE(st.st_mode)
         if old & ~mask:
@@ -76,120 +187,277 @@ def restrict(path, mask=0o700, follow=False):
         os.close(fd)
 
 
-def tighten():
-    """Private modes for this plugin's files, including ones older versions left."""
+def leftovers(path):
+    """Temporary files of a save of path that was interrupted (and the fixed
+    name older versions used), among the first SWEEP_NAMES entries of its folder."""
+    folder, name = os.path.split(path)
+    found = [path + ".tmp"]
     try:
-        os.unlink(CACHE + ".tmp")
-    except FileNotFoundError:
+        with os.scandir(folder) as entries:
+            for n, entry in enumerate(entries):
+                if n >= SWEEP_NAMES:
+                    break
+                if entry.name.startswith("." + name + ".") and len(entry.name) == len(name) + 10:
+                    found.append(entry.path)
+    except OSError:
         pass
+    return found
+
+
+def tighten():
+    """Private modes for this plugin's files, including ones older versions left.
+    Symlinks are not followed: only a regular file of ours at the path is changed."""
+    for tmp in leftovers(CACHE):
+        try:
+            st = os.lstat(tmp)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and time.time() - st.st_mtime > 60:
+                os.unlink(tmp)
+        except OSError:
+            pass
     for path in (CACHE, SETTINGS):
         try:
-            restrict(os.path.realpath(path), 0o600)
+            restrict(path, 0o600, folders=False)
         except OSError:
             pass
 
 
 def write_private(path, text):
-    folder = os.path.dirname(path)
+    """Put text at path as a private file, in one step: a new temporary file
+    inside the folder, renamed over path. The folder has to be a real folder of
+    ours (not a link), and nothing that exists is opened for writing, so a link
+    at path is replaced and never written through."""
+    folder, name = os.path.split(path)
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", dir=folder)  # 0600
+    folder_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(tmp, path)
+        if os.fstat(folder_fd).st_uid != os.getuid():
+            raise PermissionError(folder + " is not a folder of ours")
+        tmp = "." + name + "." + secrets.token_hex(4)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder_fd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.replace(tmp, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=folder_fd)
+            except OSError:
+                pass
+            raise
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        os.close(folder_fd)
+
+
+def bounded(data):
+    """The report with nothing in it but what the panel shows, every list and
+    string cut to a fixed size; None when it is not a report of this version."""
+    if not isinstance(data, dict) or data.get("v") != REPORT_VERSION or not isinstance(data.get("checks"), list):
+        return None
+    checks = []
+    for c in data["checks"][:MAX_CHECKS]:
+        if not isinstance(c, dict):
+            continue
+        items = c.get("items") if isinstance(c.get("items"), list) else []
+        fix = c.get("fix") if isinstance(c.get("fix"), dict) and c.get("fix") else None
+        checks.append({"id": clean(c.get("id"), 40), "title": clean(c.get("title"), 80),
+                       "status": c.get("status") if c.get("status") in ORDER else "unknown",
+                       "detail": clean(c.get("detail"), 600), "items": [clean(i) for i in items[:MAX_ITEMS]],
+                       "fix": fix and {k: clean(fix[k], 80) for k in ("label", "action", "confirm") if k in fix}})
+    at = data.get("at")
+    out = {"v": REPORT_VERSION, "at": at if isinstance(at, int) and not isinstance(at, bool) else 0, "checks": checks}
+    for status in ("bad", "warn", "unknown"):
+        out[status] = sum(c["status"] == status for c in checks)
+    return out
+
+
+def dumped(report):
+    """The report as JSON of at most REPORT_BYTES: lists are shortened until it fits."""
+    keep = MAX_ITEMS
+    while True:
+        text = json.dumps(report)
+        if len(text) <= REPORT_BYTES or not keep:
+            return text
+        keep //= 2
+        for c in report["checks"]:
+            del c["items"][keep:]
 
 
 def roots():
     """Project folders to look in, from the settings file or the defaults."""
     wanted = DEFAULT_ROOTS
     try:
-        with open(SETTINGS) as f:
-            user = json.load(f).get("roots")
-        if isinstance(user, list) and all(isinstance(r, str) for r in user):
-            wanted = user
+        user = json.loads(read_text(SETTINGS)[0]).get("roots")
+    except FileNotFoundError:
+        user = None
     except (OSError, ValueError, AttributeError):
-        pass
+        raise Unknown("~/.config/omarchy/security.json can't be read as JSON, so no folder was looked at.")
+    if user is not None:
+        if not (isinstance(user, list) and all(isinstance(r, str) for r in user)):
+            raise Unknown('"roots" in ~/.config/omarchy/security.json is not a list of folders, so none was looked at.')
+        if len(user) > MAX_ROOTS:
+            raise Unknown(f'"roots" in ~/.config/omarchy/security.json names more than {MAX_ROOTS} folders, so none was looked at.')
+        wanted = user
     out = []
     for r in wanted:
-        p = os.path.realpath(os.path.expanduser(r))
-        if os.path.isdir(p) and p not in out:
+        r = os.path.expanduser(r)
+        p = os.path.realpath(r)
+        if os.path.isabs(r) and os.path.isdir(p) and p not in out:
             out.append(p)
     return out
 
 
-def env_files():
+class Walk:
+    """The folders below the project folders, top down and within limits: the
+    search stops (cut) at WALK_DIRS folders, WALK_NAMES entries or the
+    deadline, goes WALK_DEPTH levels down, and counts the folders it could not
+    read. Symlinked folders are not entered. Yields (levels below the project
+    folder, path, folder names, other names); taking a name out of the folder
+    names keeps the search out of that folder."""
+
+    def __init__(self):
+        self.roots, self.seen, self.names, self.cut, self.unreadable, self.deeper = roots(), 0, 0, False, 0, False
+
+    def __iter__(self):
+        todo = [(root, 0) for root in reversed(self.roots)]
+        while todo and not self.cut:
+            path, depth = todo.pop()
+            if self.seen >= WALK_DIRS or time.monotonic() > DEADLINE:
+                self.cut = True
+                break
+            dirs, files = [], []
+            try:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if self.names >= WALK_NAMES:
+                            self.cut = True
+                            break
+                        self.names += 1
+                        try:
+                            folder = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            folder = False
+                        (dirs if folder else files).append(entry.name)
+            except OSError:
+                self.unreadable += 1
+                continue
+            self.seen += 1
+            dirs.sort()
+            yield depth, path, dirs, files
+            if depth >= WALK_DEPTH:
+                self.deeper = self.deeper or bool(dirs)
+            elif len(todo) + len(dirs) > WALK_DIRS:
+                self.cut = True
+            else:
+                todo.extend((os.path.join(path, name), depth + 1) for name in reversed(dirs))
+
+    def full(self):
+        """Called by a search that has collected as much as it keeps."""
+        self.cut = True
+
+    def missed(self):
+        """What the search did not cover, for the detail of a check."""
+        return ((f" {self.unreadable} folder(s) could not be read." if self.unreadable else "")
+                + (f" Folders more than {WALK_DEPTH} levels down were not looked at." if self.deeper else "")
+                + (" The search stopped early, so there may be more." if self.cut else ""))
+
+    def clear(self, cid, title, text):
+        """The result when nothing was found: "ok" only if the search got to the end."""
+        if not self.roots:
+            return check(cid, title, "info", "None of your project folders exist, so nothing was looked at. "
+                                             "Name them in ~/.config/omarchy/security.json.")
+        if self.cut:
+            return check(cid, title, "unknown", f"The search stopped after {self.seen} folder(s), before all of them "
+                                                "were looked at. Nothing was found up to there.")
+        if not self.seen:
+            return check(cid, title, "unknown", "Your project folders could not be read, so nothing was looked at.")
+        return check(cid, title, "ok", text + "." + self.missed())
+
+
+def env_files(walk):
     out = set()
-    for root in roots():
-        for d, dirs, files in os.walk(root):
-            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
-            for f in files:
-                if (f == ".env" or f.startswith(".env.")) and not re.search(r"\.(example|sample|template|dist)$", f):
-                    path = os.path.join(d, f)
-                    # Symlinks are skipped: a fix must never reach outside the folder.
-                    if os.path.isfile(path) and not os.path.islink(path):
-                        out.add(path)
+    for _, d, dirs, files in walk:
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+        for f in files:
+            if (f == ".env" or f.startswith(".env.")) and not re.search(r"\.(example|sample|template|dist)$", f):
+                path = os.path.join(d, f)
+                # Symlinks are skipped: a fix must never reach outside the folder.
+                if os.path.isfile(path) and not os.path.islink(path):
+                    out.add(path)
+        if len(out) >= MAX_FOUND:
+            walk.full()
+            break
     return sorted(out)
 
 
-def repos():
+def repos(walk):
     out = set()
-    for root in roots():
-        for d, dirs, files in os.walk(root):
-            if ".git" in dirs or ".git" in files:
-                out.add(d)
-                dirs[:] = []
-                continue
-            depth = 0 if d == root else os.path.relpath(d, root).count(os.sep) + 1
-            dirs[:] = [] if depth >= REPO_DEPTH else [x for x in dirs if x not in SKIP_DIRS]
+    for depth, d, dirs, files in walk:
+        if ".git" in dirs or ".git" in files:
+            out.add(d)
+            dirs[:] = []
+            if len(out) >= MAX_FOUND:
+                walk.full()
+                break
+            continue
+        dirs[:] = [] if depth >= REPO_DEPTH else [x for x in dirs if x not in SKIP_DIRS]
     return sorted(out)
 
 
 def c_updates():
     code, out = run(["checkupdates"], timeout=90)
-    if code == 2 or (code == 0 and not out.strip()):
+    pkgs = [p for p in out.splitlines() if p.split()]
+    if code == 2 or (code == 0 and not pkgs):
         return check("updates", "System updates", "ok", "Everything is up to date.")
     if code != 0:
-        return check("updates", "System updates", "info", "Couldn't check for updates (offline?).")
-    pkgs = out.strip().splitlines()
+        raise Unknown("Couldn't check for updates (offline, or checkupdates is not installed).")
     important = [p for p in pkgs if re.match(r"(linux|openssl|openssh|sudo|glibc|systemd|hyprland|brave|firefox|chromium)", p)]
     return check("updates", "System updates", "warn" if important or len(pkgs) > 30 else "info",
                  f"{len(pkgs)} updates waiting" + (f", including {len(important)} security-relevant" if important else "") + ".",
-                 [p.split()[0] + "  " + " ".join(p.split()[1:]) for p in (important or pkgs)[:12]],
+                 listed([p.split()[0] + "  " + " ".join(p.split()[1:]) for p in important or pkgs], 12),
                  {"label": "Update now", "action": "update"})
 
 
 def active(unit):
-    return run(["systemctl", "is-active", "--quiet", unit])[0] == 0
+    """True or False; None when systemd gave no answer."""
+    code = run(["systemctl", "is-active", "--quiet", unit], timeout=10)[0]
+    return True if code == 0 else False if code in (3, 4) else None
 
 
+@functools.lru_cache(maxsize=None)
 def firewall_running():
-    """Name of the active firewall service, or None."""
-    if active("ufw"):
-        # ufw.service stays "active" even after "ufw disable".
-        try:
-            with open(UFW_CONF) as f:
-                if re.search(r"^ENABLED=no", f.read(), re.M):
-                    return next((u for u in ("firewalld", "nftables") if active(u)), None)
-        except OSError:
-            pass
-        return "ufw"
-    return next((u for u in ("firewalld", "nftables") if active(u)), None)
+    """Name of the active firewall service, "" when there is none, None when
+    that could not be found out."""
+    unsure = False
+    for unit in ("ufw", "firewalld", "nftables"):
+        state = active(unit)
+        if state and unit == "ufw":
+            # ufw.service stays "active" even after "ufw disable".
+            try:
+                if re.search(r"^ENABLED=no", read_text(UFW_CONF)[0], re.M):
+                    continue
+            except OSError:
+                state = None
+        if state:
+            return unit
+        unsure = unsure or state is None
+    return None if unsure else ""
 
 
 def c_firewall():
     name = firewall_running()
+    if name is None:
+        raise Unknown("Couldn't find out whether a firewall service is active.")
     if name:
-        return check("firewall", "Firewall", "ok", f"{name} is running.")
+        return check("firewall", "Firewall", "ok", f"The {name} service is active. Its rules are not read.")
     fix = {"label": "Enable ufw (asks first)", "action": "firewall"} if shutil.which("ufw") else None
     return check("firewall", "Firewall", "bad", "No ufw, firewalld or nftables service is active.", fix=fix)
 
 
 def c_exposed():
     code, out = run(["ss", "-ltnpH"])
-    items = []
+    if code != 0:
+        raise Unknown("Couldn't list the listening ports (ss did not run).")
+    items = set()
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 4:
@@ -198,18 +466,20 @@ def c_exposed():
         if addr.strip("[]") not in ("0.0.0.0", "*", "::"):
             continue
         m = re.search(r'\("([^"]+)",pid=(\d+)', line)
-        items.append(f":{port}  {m.group(1) if m else 'system service'}")
+        items.add(f":{port}  {m.group(1) if m else 'system service'}")
     if not items:
         return check("exposed", "Open to the network", "ok", "Nothing is listening on all network interfaces.")
-    fw = firewall_running() is not None
+    fw = firewall_running()
     return check("exposed", "Open to the network", "info" if fw else "warn",
-                 f"{len(items)} ports listen on all interfaces" + (" (the firewall should block them from outside)." if fw else " and no firewall is running."),
-                 sorted(set(items)))
+                 f"{len(items)} ports listen on all interfaces"
+                 + (" (the firewall should block them from outside)." if fw
+                    else " and no firewall is running." if fw == "" else " and the firewall could not be checked."),
+                 listed(sorted(items), 40))
 
 
-def loose_env_files():
+def loose_env_files(walk):
     out = []
-    for f in env_files():
+    for f in env_files(walk):
         try:
             mode, ours = mode_of(f)
         except OSError:
@@ -220,141 +490,250 @@ def loose_env_files():
 
 
 def c_env_perms():
-    loose = loose_env_files()
+    walk = Walk()
+    loose = loose_env_files(walk)
     if not loose:
-        return check("env-perms", ".env file permissions", "ok", "No .env file of yours is open to other users.")
-    return check("env-perms", ".env file permissions", "warn", f"{len(loose)} .env files are open to other users on this computer.",
+        return walk.clear("env-perms", ".env file permissions", "No .env file of yours is open to other users")
+    return check("env-perms", ".env file permissions", "warn",
+                 f"{len(loose)} .env files are open to other users on this computer." + walk.missed(),
                  listed([short(f) for f in loose]),
                  {"label": "Make them private", "action": "env-perms",
                   "confirm": f"Click again to change {len(loose)} files"})
 
 
 def private_keys():
-    out = []
-    for f in sorted(glob.glob(os.path.join(HOME, ".ssh", "*"))):
-        if f.endswith(".pub") or os.path.basename(f) in ("known_hosts", "known_hosts.old", "config", "authorized_keys") or not os.path.isfile(f):
-            continue
-        try:
-            with open(f, errors="ignore") as fh:
-                head = fh.read(64)
-        except OSError:
-            continue
-        if "PRIVATE KEY" in head:
-            out.append(f)
-    return out
+    """(private key files in ~/.ssh, whether the whole folder was looked at)"""
+    out, complete = [], True
+    try:
+        with os.scandir(os.path.join(HOME, ".ssh")) as entries:
+            for n, entry in enumerate(entries):
+                if n >= MAX_FOUND:
+                    complete = False
+                    break
+                f = entry.path
+                if (entry.name.startswith(".") or f.endswith(".pub") or not os.path.isfile(f)
+                        or entry.name in ("known_hosts", "known_hosts.old", "config", "authorized_keys")):
+                    continue
+                try:
+                    head = read_text(f, 64)[0]
+                except OSError:
+                    continue
+                if "PRIVATE KEY" in head:
+                    out.append(f)
+    except OSError:
+        complete = False
+    return sorted(out), complete
 
 
 def c_ssh():
     d = os.path.join(HOME, ".ssh")
     if not os.path.isdir(d):
         return check("ssh-perms", "SSH keys", "info", "No ~/.ssh folder.")
-    bad, nopass = [], []
+    bad, nopass, unsure = [], [], []
     if mode_of(d, follow=True)[0] & 0o077:
         bad.append("~/.ssh folder")
-    for f in private_keys():
+    keys, complete = private_keys()
+    for f in keys:
         if mode_of(f, follow=True)[0] & 0o077:
             bad.append(short(f))
-        elif run(["ssh-keygen", "-y", "-P", "", "-f", f], timeout=5)[0] == 0:
+            continue
+        code = run(["ssh-keygen", "-y", "-P", "", "-f", f], timeout=5)[0]
+        if code == 0:
             nopass.append(short(f))
+        elif code is None:
+            unsure.append(short(f))
     if bad:
-        return check("ssh-perms", "SSH keys", "bad", "The SSH folder or private keys are open to other users.", bad,
+        return check("ssh-perms", "SSH keys", "bad", "The SSH folder or private keys are open to other users.", listed(bad),
                      {"label": "Fix permissions", "action": "ssh-perms",
                       "confirm": f"Click again to change {len(bad)} item(s)"})
+    if not complete:
+        return check("ssh-perms", "SSH keys", "unknown",
+                     f"~/.ssh could not be listed, or holds more than {MAX_FOUND} entries, so not every key was looked at.")
     if nopass:
         return check("ssh-perms", "SSH keys", "info", f"{len(nopass)} private keys have no passphrase (anyone with the file can use them).",
-                     nopass, {"label": "How to add a passphrase", "action": "ssh-help"})
-    return check("ssh-perms", "SSH keys", "ok", "No permission or passphrase problems found.")
+                     listed(nopass), {"label": "How to add a passphrase", "action": "ssh-help"})
+    if unsure:
+        return check("ssh-perms", "SSH keys", "unknown",
+                     f"Permissions are fine, but {len(unsure)} private keys could not be tested for a passphrase (ssh-keygen did not run).",
+                     listed(unsure))
+    return check("ssh-perms", "SSH keys", "ok", f"No permission or passphrase problems found in {len(keys)} private keys.")
 
 
-def secret_findings():
-    """[(path, line number, kind)] - never the value."""
+def secret_findings(partial=None):
+    """[(path, line number, kind)] - never the value. Files that could not be
+    read, or not to the end, are added to partial."""
     found = []
     for name in SECRET_FILES:
         f = os.path.join(HOME, name)
         if not os.path.isfile(f):
             continue
         try:
-            with open(f, errors="ignore") as fh:
-                for n, line in enumerate(fh, 1):
-                    for kind, pat in SECRET_PATTERNS:
-                        if re.search(pat, line):
-                            found.append((f, n, kind))
+            text, whole = read_text(f)
         except OSError:
-            pass
+            text, whole = "", False
+        for n, line in enumerate(text.split("\n"), 1):
+            if len(found) >= MAX_FOUND:
+                whole = False
+                break
+            for kind, pat in SECRET_PATTERNS:
+                if re.search(pat, line):
+                    found.append((f, n, kind))
+        if not whole and partial is not None:
+            partial.append(short(f))
     return found
 
 
 def c_plain_secrets():
-    found = secret_findings()
-    if not found:
-        return check("plain-secrets", "Tokens in shell config", "ok", "No known token formats found in your shell, npm or git config files.")
-    return check("plain-secrets", "Tokens in shell config", "warn",
-                 "Tokens are written in plain text in config files. Anything that reads these files (or a screen share) can leak them.",
-                 listed([f"{short(f)}:{n}  {kind}" for f, n, kind in found]),
-                 {"label": "Open " + short(found[0][0]), "action": "edit-secrets"})
+    partial = []
+    found = secret_findings(partial)
+    if found:
+        return check("plain-secrets", "Tokens in shell config", "warn",
+                     "Tokens are written in plain text in config files. Anything that reads these files (or a screen share) can leak them."
+                     + (" Some files could not be read to the end." if partial else ""),
+                     listed([f"{short(f)}:{n}  {kind}" for f, n, kind in found]),
+                     {"label": "Open " + short(found[0][0]), "action": "edit-secrets"})
+    if partial:
+        return check("plain-secrets", "Tokens in shell config", "unknown",
+                     "These files could not be read, or only their first 1 MiB was. Nothing was found in what was read.",
+                     listed(partial))
+    return check("plain-secrets", "Tokens in shell config", "ok", "No known token formats found in your shell, npm or git config files.")
 
 
 def c_tracked_env():
-    hits = []
-    for repo in repos():
+    walk = Walk()
+    found = repos(walk)
+    hits, failed = [], []
+    for repo in found:
         # A repository's own config must not run anything (core.fsmonitor), and a
         # broken one must not fall through to a parent repository.
         env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_CEILING_DIRECTORIES=os.path.dirname(repo))
-        _, out = run(["git", "-c", "core.fsmonitor=false", "-C", repo, "ls-files", "-z"], env=env)
+        # Git picks the .env files itself, so a huge index is not read in here.
+        code, out = run(["git", "-c", "core.fsmonitor=false", "-C", repo, "ls-files", "-z", "--",
+                         ":(glob)**/.env", ":(glob)**/.env.*"], env=env)
+        if code != 0:
+            failed.append(os.path.basename(repo))
+            continue
         for f in out.split("\0"):
-            if re.fullmatch(r"\.env(\.(local|production|prod|staging|development|dev))?", os.path.basename(f)):
+            if len(hits) < MAX_FOUND and re.fullmatch(r"\.env(\.(local|production|prod|staging|development|dev))?", os.path.basename(f)):
                 hits.append(os.path.basename(repo) + "/" + f)
-    if not hits:
-        return check("tracked-env", ".env files in git", "ok", "No .env files are tracked by git in your project folders.")
-    return check("tracked-env", ".env files in git", "bad",
-                 "These .env files are tracked by git. Anything secret in them is in the history and goes wherever the repository is pushed.",
-                 listed(hits))
+    unread = f" git could not list {len(failed)} other repositories, so they were not checked." if failed else ""
+    if hits:
+        return check("tracked-env", ".env files in git", "bad",
+                     "These .env files are tracked by git. Anything secret in them is in the history and goes wherever the repository is pushed."
+                     + unread + walk.missed(), listed(hits))
+    if failed:
+        return check("tracked-env", ".env files in git", "unknown",
+                     f"git could not list {len(failed)} of {len(found)} repositories, so they were not checked.", listed(failed))
+    if walk.seen and not walk.cut and not found:
+        return check("tracked-env", ".env files in git", "info",
+                     "No git repository found in your project folders (three levels deep)." + walk.missed())
+    return walk.clear("tracked-env", ".env files in git",
+                      f"No .env files are tracked by git in the {len(found)} repositories in your project folders")
+
+
+def idle_lock_seconds(conf):
+    """Seconds until the shell's idle lock, 0 when it is off: what
+    IdleModel.secondsFromConfig makes of idle.lock (default 300)."""
+    idle = conf.get("idle") if isinstance(conf, dict) else None
+    if not isinstance(idle, dict) or "lock" not in idle:
+        return 300
+    value = idle["lock"]
+    if value is None or isinstance(value, bool):
+        return int(bool(value))
+    if isinstance(value, str):
+        try:
+            value = float(value.strip() or 0)
+        except ValueError:
+            raise Unknown("idle.lock in ~/.config/omarchy/shell.json is not a number of seconds.")
+    if not isinstance(value, (int, float)):
+        raise Unknown("idle.lock in ~/.config/omarchy/shell.json is not a number of seconds.")
+    return int(value) if 0 <= value < float("inf") else 300
 
 
 def c_screen_lock():
     try:
-        idle = json.load(open(os.path.join(HOME, ".config/omarchy/shell.json"))).get("idle", {})
-        lock = idle.get("lock")
+        text, whole = read_text(SHELL_JSON)
+        if not whole:
+            raise ValueError("too large")
+        seconds = idle_lock_seconds(json.loads(text))
+    except FileNotFoundError:
+        seconds = 300
     except (OSError, ValueError):
-        lock = None
-    if lock in (0, False):
+        raise Unknown("~/.config/omarchy/shell.json can't be read, so the idle lock setting is not known.")
+    if not seconds:
         return check("screen-lock", "Screen lock", "warn", "Automatic screen lock is turned off.")
-    return check("screen-lock", "Screen lock", "ok", "The screen locks automatically when idle" + (f" ({int(lock) // 60} min)." if isinstance(lock, (int, float)) and lock else "."))
+    after = f"{seconds // 60} min" if seconds >= 60 else f"{seconds} s"
+    if os.path.exists(STAY_AWAKE):
+        return check("screen-lock", "Screen lock", "info",
+                     f"The idle lock is set to {after}, but Stay Awake is on, so the screen does not lock by itself.")
+    return check("screen-lock", "Screen lock", "ok", f"The screen is set to lock after {after} without input.")
 
 
 def c_encryption():
-    _, out = run(["lsblk", "-rno", "TYPE"])
+    code, out = run(["lsblk", "-rno", "TYPE"])
+    if code != 0:
+        raise Unknown("Couldn't list the disks (lsblk did not run).")
     if "crypt" in out.split():
-        return check("disk", "Disk encryption", "ok", "An encrypted (dm-crypt) volume is in use.")
+        return check("disk", "Disk encryption", "ok", "An encrypted (dm-crypt) volume is in use. Which folders are on it is not checked.")
     return check("disk", "Disk encryption", "warn", "No encrypted volume found — a lost laptop means readable files (including .env secrets).")
 
 
-CHECKS = [c_firewall, c_tracked_env, c_ssh, c_env_perms, c_plain_secrets, c_exposed, c_screen_lock, c_encryption, c_updates]
+CHECKS = [("firewall", "Firewall", c_firewall), ("tracked-env", ".env files in git", c_tracked_env),
+          ("ssh-perms", "SSH keys", c_ssh), ("env-perms", ".env file permissions", c_env_perms),
+          ("plain-secrets", "Tokens in shell config", c_plain_secrets), ("exposed", "Open to the network", c_exposed),
+          ("screen-lock", "Screen lock", c_screen_lock), ("disk", "Disk encryption", c_encryption),
+          ("updates", "System updates", c_updates)]
 
 
 def cmd_run():
     results = []
-    for fn in CHECKS:
+    for cid, title, fn in CHECKS:
         try:
             results.append(fn())
-        except Exception as e:  # one broken check must not hide the others
-            results.append(check(fn.__name__[2:], fn.__name__[2:], "info", f"Check failed ({type(e).__name__})."))
-    order = {"bad": 0, "warn": 1, "info": 2, "ok": 3}
-    results.sort(key=lambda c: order[c["status"]])
-    data = {"v": REPORT_VERSION, "at": int(time.time()), "checks": results,
-            "bad": sum(c["status"] == "bad" for c in results), "warn": sum(c["status"] == "warn" for c in results)}
-    write_private(CACHE, json.dumps(data))
-    print(json.dumps(data))
+        except Unknown as e:
+            results.append(check(cid, title, "unknown", str(e)))
+        except Exception as e:  # one broken check must not hide the others, or pass for "ok"
+            results.append(check(cid, title, "unknown", f"This check failed ({type(e).__name__}), so its result is not known."))
+    results.sort(key=lambda c: ORDER[c["status"]])
+    text = dumped(bounded({"v": REPORT_VERSION, "at": int(time.time()), "checks": results}))
+    try:
+        write_private(CACHE, text)
+    except OSError as e:  # said, so that a result the panel can't show does not pass for a finished check
+        sys.exit(f"seccheck: the report could not be saved ({e})")
+    print(text)
+
+
+def cmd_report():
+    """The saved report for the panel and the service: read with a size limit,
+    cut to size again, and {} for anything that is not a report of this version."""
+    report = None
+    try:
+        text, whole = read_text(CACHE, REPORT_BYTES, follow=False)
+        if whole:
+            report = bounded(json.loads(text))
+    except (OSError, ValueError):
+        pass
+    print(dumped(report) if report else "{}")
 
 
 def cmd_fix(cid):
+    cut = False
     if cid == "env-perms":
-        targets = [(f, False) for f in loose_env_files()]
+        try:
+            walk = Walk()
+            targets = [(f, False) for f in loose_env_files(walk)]
+        except Unknown as e:
+            print(json.dumps({"ok": False, "error": str(e)}))
+            sys.exit(1)
+        cut = walk.cut
     elif cid == "ssh-perms":
+        # Links in ~/.ssh are followed, as ssh follows them when it checks the modes.
         d = os.path.join(HOME, ".ssh")
-        targets = [(p, True) for p in ([d] if os.path.isdir(d) else []) + private_keys()]
+        keys, complete = private_keys()
+        cut = not complete
+        targets = [(p, True) for p in ([d] if os.path.isdir(d) else []) + keys]
     else:
-        print(json.dumps({"error": "No automatic fix for " + cid}))
+        print(json.dumps({"error": "No automatic fix for " + clean(cid, 40)}))
         sys.exit(1)
     changed = failed = 0
     for path, follow in targets:
@@ -362,8 +741,9 @@ def cmd_fix(cid):
             changed += restrict(path, 0o700, follow)
         except OSError:
             failed += 1
-    print(json.dumps({"ok": not failed, "changed": changed, "failed": failed}))
-    sys.exit(1 if failed else 0)
+    done = not failed and not cut
+    print(json.dumps({"ok": done, "changed": changed, "failed": failed}))
+    sys.exit(0 if done else 1)
 
 
 def confirmed(question):
@@ -373,7 +753,7 @@ def confirmed(question):
         return False
 
 
-def terminal_action(cid):
+def terminal_action(cid, found):
     if cid == "firewall":
         print("This will run:\n")
         for cmd in FIREWALL_COMMANDS:
@@ -392,7 +772,6 @@ def terminal_action(cid):
     elif cid == "ssh-help":
         print("To add a passphrase to a key, run:\n\n  ssh-keygen -p -f ~/.ssh/<key>\n")
     elif cid == "edit-secrets":
-        found = secret_findings()
         if not found:
             return print("No tokens found any more.")
         editor = shlex.split(os.environ.get("EDITOR") or "nvim")
@@ -401,9 +780,14 @@ def terminal_action(cid):
 
 def cmd_terminal(cid):
     if cid not in ("firewall", "update", "ssh-help", "edit-secrets"):
-        sys.exit("No terminal action for " + cid)
+        sys.exit("No terminal action for " + clean(cid, 40))
+    found = secret_findings() if cid == "edit-secrets" else []
+    # Everything this program does by itself is done. From here on it waits for
+    # the person at the terminal and runs what they agree to, for as long as
+    # that takes: the one place without a time limit (see the top of the file).
+    signal.alarm(0)
     try:
-        terminal_action(cid)
+        terminal_action(cid, found)
     except OSError as e:
         print(f"Could not run it: {e}")
     except KeyboardInterrupt:
@@ -414,12 +798,13 @@ def cmd_terminal(cid):
         pass
 
 
-if __name__ == "__main__":
-    a = sys.argv[1:]
-    if a[:1] in (["run"], ["fix"], ["terminal"], ["tighten"]):
+def main(a):
+    if a[:1] in (["run"], ["report"], ["fix"], ["terminal"], ["tighten"]):
         tighten()
     if a == ["run"]:
         cmd_run()
+    elif a == ["report"]:
+        cmd_report()
     elif a[:1] == ["fix"] and len(a) == 2:
         cmd_fix(a[1])
     elif a[:1] == ["terminal"] and len(a) == 2:
@@ -427,3 +812,7 @@ if __name__ == "__main__":
     elif a != ["tighten"]:
         print(__doc__)
         sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
