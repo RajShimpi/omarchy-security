@@ -34,7 +34,7 @@ example `omarchy bar move rajshimpi.security --section left`.
 | `.env` file permissions | `.env` and `.env.*` files you own that group or others can access, up to 12 folder levels below your project folders. Example, sample, template and dist files, symlinks, and the folders `node_modules`, `.git`, `vendor`, `.venv`, `venv`, `__pycache__`, `dist`, `build`, `.next` and `.cache` are skipped. | **Make them private** |
 | SSH keys | Permissions of `~/.ssh` and of private keys in it; keys without a passphrase | **Fix permissions**, or instructions |
 | Tokens in shell config | Known token formats (GitLab, GitHub, OpenAI/Anthropic, AWS, Slack, Shopify, Plane, Stripe) in the first 1 MiB of `.bashrc`, `.bash_profile`, `.profile`, `.zshrc`, `config.fish`, `.npmrc` and `.gitconfig` | Opens the first file in `$EDITOR` |
-| Open to the network | TCP ports listening on all interfaces, with the process name when visible | none |
+| Open to the network | TCP listeners (from `ss`) that are not on loopback only: those bound to all interfaces and those bound to one network address (LAN, VPN, container bridge, link-local, IPv6), each with its address, port and the process name when visible. Only `127.0.0.0/8`, `::1` and `localhost` are left out; an address that can't be read is listed as printed. Firewall rules are not read, so whether a listener can be reached from outside is not checked. | none |
 | Screen lock | The shell's idle lock: `idle.lock` in `~/.config/omarchy/shell.json`, read the way the shell reads it (missing means 5 minutes; `0`, `null`, `false` and an empty value mean off), and whether Stay Awake is on. Apps that keep the screen awake are not seen. | none |
 | Disk encryption | Whether `lsblk` shows any dm-crypt volume. Which folders are on it is not checked. | none |
 | System updates | `checkupdates` | **Update now**, in a terminal |
@@ -60,6 +60,14 @@ done.
 
 Two things are noted in the text of a result without changing it: folders below
 a project folder that could not be read, and folders more than 12 levels down.
+
+**Open to the network** says only what was seen: which services listen on a
+network address. It is a warning whenever there is one, whether or not a
+firewall service is active, because the plugin does not read firewall rules:
+whether outside connections can reach a listener is not checked, and the result
+says so. It passes only when nothing listens on a network address. In the same
+way, **Firewall** passing means that a firewall service is active, not that its
+rules stop anything.
 
 ### Limits
 
@@ -113,9 +121,10 @@ Nothing is changed without a second step:
   sudo systemctl enable --now ufw
   ```
 
-  They block incoming connections that have no allow rule, including SSH, and
-  replace your default incoming policy. If one of them fails, the rest are not
-  run.
+  They set ufw's default policy for incoming connections to deny, replacing the
+  one you have, and switch ufw on. Connections that have no allow rule,
+  including SSH, can stop working. If one of the commands fails, the rest are
+  not run.
 
 ## Walk-away lock
 
